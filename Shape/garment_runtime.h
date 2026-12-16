@@ -1647,7 +1647,8 @@ static bool bnConsumeDiag() {
 static void bnGarmentOffInner(bool close_ipc) {
     try {
         bnClearLiveBones();
-        bnTintRestore("off / unload", uintptr_t(pedObject()));
+        if (g_bnTintActive)
+            bnTintRestore("off / unload", uintptr_t(metaped::pedObject(game::me())));
         bnMeshRestoreAll("off / unload");
         g_bnTintOwned.clear();
         g_bnLost.clear();
