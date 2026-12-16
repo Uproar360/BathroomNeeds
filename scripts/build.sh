@@ -43,7 +43,7 @@ build_plugin() {
     done
     local cpp_obj="$BUILD_DIR/obj/garment_standalone.o"
     "$ZIG_BIN" c++ -fms-extensions -fno-sanitize=all -D_CRT_SECURE_NO_WARNINGS \
-        -target x86_64-windows-gnu -std=c++17 -O2 -Wall -Wextra -Werror \
+        -target x86_64-windows-gnu -std=c++17 -Isource -O2 -Wall -Wextra -Werror \
         -c source/garment_standalone.cpp -o "$cpp_obj"
     "$ZIG_BIN" c++ -target x86_64-windows-gnu -shared -O2 -s \
         "${c_objs[@]}" "$cpp_obj" \
