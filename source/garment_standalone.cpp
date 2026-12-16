@@ -224,7 +224,7 @@ static bool bnEnsureInit() {
     using BaseFn = void *(*)();
     HMODULE vh = GetModuleHandleW(L"ViceHook.dll");
     if (vh) {
-        auto fn = reinterpret_cast<BaseFn>(GetProcAddress(vh, "getGameBase"));
+        auto fn = reinterpret_cast<BaseFn>(reinterpret_cast<void *>(GetProcAddress(vh, "getGameBase")));
         if (fn) g_base = reinterpret_cast<uintptr_t>(fn());
     }
     if (!g_base) g_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
