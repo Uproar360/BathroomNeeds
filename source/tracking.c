@@ -225,7 +225,7 @@ void observe(Sample *p,Ref ped,const Needs *s,Action action,bool gameplay) {
     t.time=p->ms;
     read_food(p,ped,&s->cfg,gameplay);
     if (gameplay && p->on_foot && s->cfg.watch_fixtures)
-        p->fixture=detect(p->pos,s->save.player[p->who].stains!=0,
+        p->fixture=detect(p->pos,s->save.player[p->who].stains!=0 || s->preview_hold!=0,
                           action==USE_BOTH || action==USE_BLADDER || action==MARK,s->cfg.debug);
     else t.saw_object=false;
 }

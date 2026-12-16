@@ -18,16 +18,19 @@ static void reset(void) {
 }
 static void profiles(void) {
     reset();
+    /* Verify slower default pacing (120m bladder, 300m bowels, starting at 15% / 5%) */
+    assert(s.cfg.minutes[BLADDER]==120 && s.cfg.minutes[BOWELS]==300);
+    assert(percent(s.save.player[JASON].level[0])==15 && percent(s.save.player[JASON].level[1])==5);
     s.cfg.minutes[0]=1;
     s.cfg.minutes[1]=2;
     seconds(12);
-    assert(percent(s.save.player[JASON].level[0])==45);
-    assert(percent(s.save.player[JASON].level[1])==20);
+    assert(percent(s.save.player[JASON].level[0])==35);
+    assert(percent(s.save.player[JASON].level[1])==15);
     p.who=LUCIA;
     tick(100,NO_ACTION);
     seconds(6);
-    assert(percent(s.save.player[LUCIA].level[0])==35);
-    assert(percent(s.save.player[JASON].level[0])==45);
+    assert(percent(s.save.player[LUCIA].level[0])==25);
+    assert(percent(s.save.player[JASON].level[0])==35);
     double f=s.save.player[LUCIA].level[0];
     tick(0,NO_ACTION);
     tick(240000,NO_ACTION);
@@ -46,7 +49,7 @@ static void profiles(void) {
     tick(0,NO_ACTION);
     tick(1000,NO_ACTION);
     assert(fabs(s.save.player[LUCIA].level[0]-f-100.0/60)<0.00001);
-    puts("PASS  per-player timing, pause, large gaps, timer wrap");
+    puts("PASS  slower default pacing, per-player timing, pause, large gaps, timer wrap");
 }
 static void visits(void) {
     reset();
@@ -67,7 +70,7 @@ static void visits(void) {
     seconds(3);
     p.pos.x+=1;
     tick(1000,NO_ACTION);
-    assert(!s.visit.active && s.save.player[0].level[0]>=25);
+    assert(!s.visit.active && s.save.player[0].level[0]>=15);
     p.pos.x-=1;
     tick(0,USE_BOTH);
     seconds(1);
@@ -77,7 +80,7 @@ static void visits(void) {
     seconds(3);
     p.who=LUCIA;
     tick(1000,NO_ACTION);
-    assert(!s.visit.active && s.save.player[1].level[0]==25);
+    assert(!s.visit.active && s.save.player[1].level[0]==15);
     tick(0,USE_BOTH);
     p.on_foot=false;
     seconds(1);
@@ -85,7 +88,7 @@ static void visits(void) {
     p.on_foot=true;
     tick(0,USE_BLADDER);
     seconds(2);
-    assert(s.save.player[1].level[0]==0 && s.save.player[1].level[1]==10);
+    assert(s.save.player[1].level[0]==0 && s.save.player[1].level[1]==5);
     assert(s.save.player[0].level[0]>0);
     tick(0,USE_BOTH);
     seconds(3);
@@ -134,28 +137,54 @@ static void geography(void) {
     assert(!s.prev.active);
     puts("PASS  three public areas, exact overrides, removal, limits, invalid positions");
 }
-static void warnings(void) {
+static void warnings_and_minigame(void) {
+    /* 1. Test 50 / 80 / 100 warnings + passive grace countdown when minigame is OFF */
     reset();
-    s.cfg.minutes[0]=1; s.cfg.grace_sec=10;
-    seconds(27);
-    assert(strstr(s.notice,"70%"));
-    seconds(12);
-    assert(strstr(s.notice,"90%"));
-    seconds(6);
-    assert(strstr(s.notice,"full"));
+    s.cfg.minutes[0]=1; s.cfg.grace_sec=10; s.cfg.minigame=false;
+    seconds(21); /* 15% + 35% = 50% */
+    assert(strstr(s.notice,"50%") && s.cue==B50);
+    seconds(18); /* 50% + 30% = 80% */
+    assert(strstr(s.notice,"80%") && s.cue==B80 && s.jolt_amp>0.15f);
+    seconds(12); /* 80% + 20% = 100% */
+    assert(strstr(s.notice,"full") && s.cue==B100);
     seconds(9);
     assert(s.save.player[0].level[0]==100);
     seconds(1);
     assert(s.save.player[0].level[0]==0 && s.save.player[0].stains==WET);
-    assert(s.save.player[0].level[1]>10);
     tick(0,MARK); tick(0,USE_BOTH); seconds(4);
     assert(!s.save.player[0].stains);
+
+    /* 2. Test active 100% Hold-It timing minigame (hit restores control, miss drops control, 0 -> accident) */
+    reset();
+    s.cfg.minutes[0]=1; s.cfg.grace_sec=20; s.cfg.minigame=true;
+    s.save.player[0].level[0]=99.5;
+    seconds(1);
+    assert(s.save.player[0].level[0]==100 && s.hold.active && s.hold.need_mask==WET);
+    float c_start=s.hold.control;
+    seconds(2);
+    assert(s.hold.active && s.hold.control < c_start);
+    /* Force cursor into green zone and press HOLD_TAP -> hit! */
+    s.hold.cursor = s.hold.zone_pos;
+    float before_hit = s.hold.control;
+    float old_w = s.hold.zone_width;
+    tick(50, HOLD_TAP);
+    assert(s.hold.hits==1 && s.hold.last_result==1 && s.hold.control > before_hit && s.hold.zone_width < old_w);
+    /* Force cursor outside green zone and press HOLD_TAP -> miss + jolt! */
+    s.hold.cursor = s.hold.zone_pos > 0.5f ? 0.02f : 0.98f;
+    float before_miss = s.hold.control;
+    tick(50, HOLD_TAP);
+    assert(s.hold.misses==1 && s.hold.last_result==-1 && s.hold.control < before_miss - 15.0f && s.jolt_amp > 0.30f);
+    /* Ignoring the minigame drains control to 0 and triggers accident */
+    for (int i=0; i<30 && s.hold.active; ++i) seconds(1);
+    assert(!s.hold.active && s.save.player[0].stains==WET && s.save.player[0].level[0]==0);
+
+    /* 3. Accidents disabled (grace_sec == 0) never starts minigame or triggers accident */
     s.cfg.grace_sec=0;
     s.cfg.minutes[1]=1;
     seconds(600);
     assert(s.save.player[0].level[0]==100 && s.save.player[0].level[1]==100);
-    assert(!s.save.player[0].stains);
-    puts("PASS  70 / 90 / 100, grace period, cleanup, accidents disabled");
+    assert(!s.hold.active && s.save.player[0].stains==WET);
+    puts("PASS  50 / 80 / 100 tiers, Hold-It minigame (hit/miss/fail), passive grace, accidents disabled");
 }
 static void storage(void) {
     reset();
@@ -195,27 +224,30 @@ static void storage(void) {
 static void food_and_clothes(void) {
     reset();
     Profile *a=&s.save.player[0];
-    s.cfg.grace_sec=10;
+    s.cfg.grace_sec=10; s.cfg.minigame=false;
     p.portions[MEAL]=1; tick(0,NO_ACTION);
-    assert(a->level[0]==29 && a->level[1]==38 && strstr(s.notice,"Meal"));
+    assert(a->level[0]==18 && a->level[1]==21 && strstr(s.notice,"Meal"));
     p.portions[MEAL]=0; p.portions[SNACK]=1;
     tick(0,NO_ACTION);
-    assert(a->level[0]==31 && a->level[1]==50 && strstr(s.notice,"Snack"));
+    assert(a->level[0]==19 && a->level[1]==28 && strstr(s.notice,"Snack"));
     p.portions[SNACK]=0; p.portions[COFFEE]=1;
     tick(0,NO_ACTION); p.portions[COFFEE]=0;
-    assert(a->level[0]==61 && a->level[1]==58 && strstr(s.notice,"Coffee"));
+    assert(a->level[0]==37 && a->level[1]==33 && strstr(s.notice,"Coffee"));
     p.portions[SHAKE]=1; tick(0,NO_ACTION); p.portions[SHAKE]=0;
-    assert(a->level[0]==79 && a->level[1]==70);
-    tick(0,LOG_MEAL); tick(0,LOG_MEAL); assert(a->level[1]==100);
+    assert(a->level[0]==48 && a->level[1]==40);
+    for (int i=0;i<4;i++) tick(0,LOG_MEAL);
+    assert(a->level[1]==100);
     seconds(9); assert(a->stains==0 && a->level[1]==100);
-    seconds(1); assert(a->stains==SOILED && a->level[1]==0 && a->level[0]>87);
-    tick(0,LOG_DRINK); seconds(10); assert(a->stains==(WET|SOILED));
-    assert(a->level[0]==0 && a->level[1]>1);
+    seconds(1); assert(a->stains==SOILED && a->level[1]==0 && a->level[0]>60);
+    for (int i=0;i<3;i++) tick(0,LOG_DRINK);
+    assert(a->level[0]==100);
+    seconds(10); assert(a->stains==(WET|SOILED));
+    assert(a->level[0]==0 && a->level[1]>0);
     p.fixture=WASH; double old=a->level[1];
     tick(0,USE_BOTH); assert(s.visit.wash && s.visit.active);
     seconds(3); assert(!a->stains && a->level[1]==old);
     tick(0,LOG_DRINK); tick(0,ACCIDENT);
-    assert(a->stains==SOILED && !a->level[1] && a->level[0]==24);
+    assert(a->stains==SOILED && !a->level[1] && a->level[0]==14);
     p.fixture=URINAL; tick(0,USE_BOTH); assert(!s.visit.both);
     seconds(2); assert(!a->level[0] && a->stains==SOILED);
     p.fixture=TOILET; tick(0,MARK); assert(!s.save.count);
@@ -224,9 +256,19 @@ static void food_and_clothes(void) {
     p.fixture=PORTABLE; tick(0,USE_BOTH); seconds(4); assert(!a->stains && !s.save.count);
     tick(0,LOG_MEAL);
     p.fixture=STALL; tick(0,USE_BOTH); seconds(4); assert(!a->level[1] && !a->level[0]);
-    puts("PASS  five serving types, natural and manual accidents, urinal, sink, toilet, stall");
+
+    /* Audit regression: INSTANT_CLEAN while paused as Lucia cleans Lucia, NOT Jason! */
+    reset();
+    s.save.player[JASON].stains = WET;
+    p.who = LUCIA; tick(100, NO_ACTION);
+    s.save.player[LUCIA].stains = SOILED;
+    tick(100, PAUSE_SIM);
+    Sample paused_s = {.who = -1};
+    needs_step(&s, paused_s, INSTANT_CLEAN);
+    assert(s.save.player[LUCIA].stains == 0 && s.save.player[JASON].stains == WET);
+    puts("PASS  five serving types, natural/manual accidents, fixtures & paused Lucia INSTANT_CLEAN");
 }
 int main(void) {
-    profiles(); visits(); geography(); warnings(); storage(); food_and_clothes();
+    profiles(); visits(); geography(); warnings_and_minigame(); storage(); food_and_clothes();
     return 0;
 }

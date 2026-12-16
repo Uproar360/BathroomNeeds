@@ -1,5 +1,6 @@
 #include "tracking.h"
 #include "vendor/kerosene_addon.h"
+#include <stdatomic.h>
 #include <string.h>
 
 /* Selected GTA VI NativeDB identifiers, see CREDITS.txt. Timed reactions live in reactions.c. */
@@ -18,9 +19,10 @@
 #define CHAR_LUCIA 0xD058819Fu
 
 static Needs sim;
-static Action pending;
+static _Atomic int pending;
+static _Atomic bool ready, hide_ui, menu_open, hold_active;
 static uint64_t next_sample;
-static bool ready, writable, hide_ui, welcomed, faded, menu_open;
+static bool writable, welcomed, faded;
 static Ref live;
 
 static uint32_t get_value(uint64_t id) {
@@ -65,30 +67,38 @@ static Sample sample(Action button) {
 
 void needs_keyboard(DWORD key,WORD repeat,BYTE scan,BOOL ext,BOOL alt,BOOL was,BOOL up) {
     (void)repeat; (void)scan; (void)ext;
-    if (!ready || was || up) return;
-    if (alt && sim.cfg.clean_key && key==sim.cfg.clean_key) pending=INSTANT_CLEAN;
-    if (alt && sim.cfg.preview_toggle_key && key==sim.cfg.preview_toggle_key) pending=TOGGLE_PREVIEW;
-    if (alt && key==56) pending=PREVIEW_WET;
-    if (alt && key==57) pending=VISUAL_STATUS;
-    if (alt && key==219) pending=SHAPE_DOWN;
-    if (alt && key==221) pending=SHAPE_UP;
-    if (alt && key==48) pending=HIDE_METERS;
-    if (key==sim.cfg.mark_key) pending=alt ? TOGGLE_HUD : MARK;
-    if (key==sim.cfg.use_key) pending=alt ? USE_BLADDER : USE_BOTH;
-    if (alt && key==sim.cfg.accident_key) pending=ACCIDENT;
-    if (alt && sim.cfg.wet_accident_key && key==sim.cfg.wet_accident_key) pending=ACCIDENT_WET;
-    if (alt && sim.cfg.preview_key && key==sim.cfg.preview_key) pending=PREVIEW;
+    if (!atomic_load_explicit(&ready, memory_order_acquire) || was || up) return;
+    if (atomic_load_explicit(&menu_open, memory_order_acquire)) return;
+
+    Action act = NO_ACTION;
+    if (alt && sim.cfg.clean_key && key==sim.cfg.clean_key) act=INSTANT_CLEAN;
+    else if (alt && sim.cfg.preview_toggle_key && key==sim.cfg.preview_toggle_key) act=TOGGLE_PREVIEW;
+    else if (alt && key==56) act=PREVIEW_WET;
+    else if (alt && key==57) act=VISUAL_STATUS;
+    else if (alt && key==219) act=SHAPE_DOWN;
+    else if (alt && key==221) act=SHAPE_UP;
+    else if (alt && key==48) act=HIDE_METERS;
+    else if (alt && key==sim.cfg.accident_key) act=ACCIDENT;
+    else if (alt && sim.cfg.wet_accident_key && key==sim.cfg.wet_accident_key) act=ACCIDENT_WET;
+    else if (alt && sim.cfg.preview_key && key==sim.cfg.preview_key) act=PREVIEW;
+    else if (key==sim.cfg.mark_key) act=alt ? TOGGLE_HUD : MARK;
+    else if (key==sim.cfg.use_key) act=alt ? USE_BLADDER : USE_BOTH;
+    else if (!alt && sim.cfg.hold_key && key==sim.cfg.hold_key &&
+             atomic_load_explicit(&hold_active, memory_order_acquire)) act=HOLD_TAP;
+
+    if (act != NO_ACTION) atomic_store_explicit(&pending, (int)act, memory_order_release);
 }
 
 static void report(const char *text) {
     logLine(text);
-    if (!hide_ui) showNotification(text);
+    if (!atomic_load_explicit(&hide_ui, memory_order_acquire)) showNotification(text);
 }
 bool plugin_start(void) {
-    ready=false;
+    atomic_store_explicit(&ready, false, memory_order_release);
+    atomic_store_explicit(&hold_active, false, memory_order_release);
+    atomic_store_explicit(&pending, (int)NO_ACTION, memory_order_release);
     next_sample=0;
     welcomed=false;
-    pending=NO_ACTION;
     needs_init(&sim);
     if (getGameVersion()!=GAME_BUILD) {
         report("Bathroom Needs paused. Requires Xbox Series build 1.0.2.1.");
@@ -113,8 +123,8 @@ bool plugin_start(void) {
     tracking_init(&sim.cfg);
     clothes_init(&sim.cfg);
     react_init();
-    ready=true;
-    logLine("Bathroom Needs 0.6.0 | Waiting for story mode.");
+    atomic_store_explicit(&ready, true, memory_order_release);
+    logLine("Bathroom Needs 0.7.0 | Waiting for story mode (works with stock Kerosene).");
     return true;
 }
 
@@ -135,14 +145,20 @@ static bool still_playing(void) {
 }
 
 void plugin_update(uint64_t wall_ms) {
-    if (!ready) return;
+    if (!atomic_load_explicit(&ready, memory_order_acquire)) return;
+    bool cur_menu = atomic_load_explicit(&menu_open, memory_order_acquire);
+    bool cur_hide = atomic_load_explicit(&hide_ui, memory_order_acquire);
+
+    /* Advance 100% Hold-It minigame cursor smoothly at frame rate BEFORE consuming any HOLD_TAP */
+    needs_hold_frame(&sim, wall_ms, cur_menu);
+
     /* Read the game at 10 Hz and immediately on input. Simulate only elapsed
        game time. Send visual state at the render rate. */
-    if (wall_ms>=next_sample || pending!=NO_ACTION) {
+    Action peek = (Action)atomic_load_explicit(&pending, memory_order_acquire);
+    if (wall_ms>=next_sample || peek!=NO_ACTION) {
         next_sample=wall_ms+100;
-        Action button=pending;
-        pending=NO_ACTION;
-        Sample current={0};
+        Action button=(Action)atomic_exchange_explicit(&pending, (int)NO_ACTION, memory_order_acq_rel);
+        Sample current={.who=-1};
         if (sim.paused || button==PAUSE_SIM) {
             live=(Ref){0};
             tracking_reset();
@@ -150,15 +166,17 @@ void plugin_update(uint64_t wall_ms) {
             current=sample(button);
             if (!(live.a|live.b) && !faded) tracking_reset();
         }
+        sim.menu_open = cur_menu;
         needs_step(&sim,current,button);
-        clothes_sample(&sim,live,menu_open,button);
-        react_sample(&sim,live,false,menu_open,sim.scene.preview);
+        atomic_store_explicit(&hold_active, sim.hold.active, memory_order_release);
+        clothes_sample(&sim,live,cur_menu,button);
+        react_sample(&sim,live,false,cur_menu,sim.scene.preview);
         if (sim.prev.active && !welcomed) {
             welcomed=true;
             if (sim.cfg.hide_meters || scene_hidden()) logLine("Bathroom Needs | Ready in free roam.");
-            else if (sim.cfg.preview_key==36 && sim.cfg.use_key==34)
-                report("Bathroom Needs 0.6.0 ready! Alt+7 previews, Alt+Del wets, Alt+Bksp cleans.");
-            else report("Bathroom Needs 0.6.0 ready with your custom keys!");
+            else if (sim.cfg.preview_key==54 && sim.cfg.use_key==34)
+                report("Bathroom Needs 0.7.0 ready! Alt+7 previews, Alt+Del wets, Alt+Bksp cleans.");
+            else report("Bathroom Needs 0.7.0 ready with your custom keys!");
         }
         bool tuning=button==VISUAL_STATUS || button==SHAPE_UP || button==SHAPE_DOWN ||
                     button==HIDE_METERS || button==TOGGLE_HUD || button==TOGGLE_PREVIEW ||
@@ -166,11 +184,12 @@ void plugin_update(uint64_t wall_ms) {
                     button==CYCLE_MESS_TYPE || button==CYCLE_WET_TYPE ||
                     button==EQUIP_HERO_PANTS || button==EXPORT_PANTS_OBJ || button==RELOAD_MORPH ||
                     button==CYCLE_HUD_POS || button==TOGGLE_SCREEN_SPLAT || button==TOGGLE_DEBUFF ||
+                    button==TOGGLE_MINIGAME ||
                     button==TOGGLE_MESH || button==TOGGLE_BONES || button==TOGGLE_SPRING ||
                     button==TOGGLE_WIDEN_BOX || button==TOGGLE_PANTS_TINT ||
                     button==TOGGLE_LOWER_DIRT || button==DIAG_DUMP;
         bool feedback=(button==PREVIEW || button==PREVIEW_WET) && sim.notice[0] && !sim.cfg.hide_meters;
-        if (sim.notice[0] && !hide_ui && (tuning || feedback || (!sim.cfg.hide_meters && !scene_hidden())))
+        if (sim.notice[0] && !cur_hide && (tuning || feedback || (!sim.cfg.hide_meters && !scene_hidden())))
             showNotification(sim.notice);
         if (sim.flush) {
             if (writable && !save_files(&sim)) {
@@ -181,35 +200,40 @@ void plugin_update(uint64_t wall_ms) {
             sim.dirty_ms=0;
         }
     }
-    if (clothes_wanted(&sim) && still_playing()) clothes_frame(&sim,live,get_value(GET_TIMER));
-    else clothes_clear(wall_ms);
-    if (!hide_ui && sim.prev.active && !sim.cfg.hide_meters && !scene_hidden()) {
-        render(&sim, wall_ms, menu_open);
-        if (!menu_open) draw_subtitle(&sim);
+    if (clothes_wanted(&sim)) {
+        if (still_playing()) clothes_frame(&sim,live,get_value(GET_TIMER),wall_ms);
+        else { clothes_clear(wall_ms); clothes_clear_debuff(); }
+    } else {
+        clothes_clear(wall_ms);
+    }
+    if (!cur_hide && sim.prev.active && !sim.cfg.hide_meters && !scene_hidden()) {
+        render(&sim, wall_ms, cur_menu);
+        if (!cur_menu) draw_subtitle(&sim);
     }
 }
 
-/* Optional menu shortcuts. ViceHook owns the single simulation loop in both
-   setups. No Kerosene pointer is called outside its own callback. */
+/* Optional menu shortcuts (works natively with stock Kerosene.asi Addon ABI v1).
+   ViceHook owns the single simulation loop. No Kerosene pointer is called outside its callback. */
 static const KeroseneApiV1 *menu_api;
 static void KEROSENE_CALL menu_tick(void *user,double dt) {
     (void)user; (void)dt;
     const KeroseneApiV1 *api=menu_api;
     if (api && KEROSENE_API_HAS(api,get_state) && api->get_state) {
         unsigned flags=api->get_state(api->context);
-        hide_ui=(flags&KEROSENE_STATE_CLEAN_MODE)!=0;
-        menu_open=(flags&KEROSENE_STATE_MENU_OPEN)!=0;
+        atomic_store_explicit(&hide_ui, (flags&KEROSENE_STATE_CLEAN_MODE)!=0, memory_order_release);
+        atomic_store_explicit(&menu_open, (flags&KEROSENE_STATE_MENU_OPEN)!=0, memory_order_release);
     }
-
 }
 static void KEROSENE_CALL menu_action(void *user) {
-    if (ready) pending=(Action)(uintptr_t)user;
+    if (atomic_load_explicit(&ready, memory_order_acquire))
+        atomic_store_explicit(&pending, (int)(uintptr_t)user, memory_order_release);
     else showNotification("Bathroom Needs is still waking up — check ViceHook.log.");
 }
 static void KEROSENE_CALL status(void *user,char *out,uint32_t cap) {
     (void)user;
     if (!out || !cap) return;
-    if (!ready || !sim.prev.active || sim.prev.who < 0 || sim.prev.who >= PLAYERS) {
+    if (!atomic_load_explicit(&ready, memory_order_acquire) || !sim.prev.active ||
+        sim.prev.who < 0 || sim.prev.who >= PLAYERS) {
         snprintf(out,cap,"%s",sim.paused ? "Paused" : "Waiting");
         return;
     }
@@ -225,7 +249,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1 *o
     out->flags=0;
     snprintf(out->id,sizeof out->id,"local.bathroomneeds");
     snprintf(out->name,sizeof out->name,"Bathroom Needs");
-    snprintf(out->version,sizeof out->version,"0.6.0");
+    snprintf(out->version,sizeof out->version,"0.7.0");
     return KEROSENE_OK;
 }
 KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1 *api) {
@@ -240,22 +264,23 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1 *a
         {USE_BOTH,"Use restroom / wash up","Use a nearby toilet, urinal, or wash up at a sink or shower. Pick again to step away."},
         {USE_BLADDER,"Quick leak (bladder only)","A quick 2-second stop that empties your bladder and leaves bowels as-is."},
         {MARK,"Save or forget bathroom spot","Mark a restroom the mod missed. Pick twice in 3s right there to forget it."},
-        {TOGGLE_HUD,"Always-on or auto HUD","Keep the yellow/brown bars on screen, or let them tuck away until you need them."},
+        {TOGGLE_HUD,"Always-on or auto HUD","Keep the yellow/brown bars on screen, or let them tuck away until 50% desperation."},
         {CYCLE_HUD_POS,"Move bars (Below/Beside Health / Above Map)","Snap the yellow & brown bars flush under Health & Stamina, beside them, or above the minimap."},
         {TOGGLE_SCREEN_SPLAT,"Toggle bar overflow & big screen splat","Overflowing yellow/brown globs launch out of the bar into one big drunk-style swaying screen splat."},
-        {TOGGLE_DEBUFF,"Toggle movement & stamina debuff","Gentle, reversible slowed gait & faster stamina drain while soaked or messy (clears on wash-up)."},
+        {TOGGLE_DEBUFF,"Toggle desperation & accident debuff","Reversible stamina/speed strain at 50%/80%/100% desperation and while soaked or messy."},
+        {TOGGLE_MINIGAME,"Toggle 100% Hold-It minigame","Active timing minigame at 100% desperation (tap H in the green zone to keep control)."},
         {PAUSE_SIM,"Pause or resume simulation","Take a breather — freezes both meters until you turn it back on."},
         {ACCIDENT,"Have a bowel accident (Alt+End)","Triggers a real messing accident right away (uses your messing style; stacks up to Overloaded!)."},
         {ACCIDENT_WET,"Have a bladder accident (Alt+Delete)","Triggers a real wetting accident right away (uses your wetting style, pants darkening, cling & yellow splat)."},
-        {LOG_MEAL,"Log a missed meal","Handy if a restaurant or cutscene meal didn't register (Bladder +4, Bowels +28)."},
-        {LOG_DRINK,"Log a missed drink","Handy if a drink didn't register (Bladder +24, Bowels +1)."},
+        {LOG_MEAL,"Log a missed meal","Handy if a restaurant or cutscene meal didn't register (Bladder +3, Bowels +16)."},
+        {LOG_DRINK,"Log a missed drink","Handy if a drink didn't register (Bladder +14, Bowels +1)."},
         {EQUIP_HERO_PANTS,"Equip Showcase Sweatpants","Puts on Light Gray Heather sweatpants (Jason Classic Joggers / Lucia Terry Sweatpants) tuned for clear sag & tint."},
         {TOGGLE_PREVIEW,"Cycle live preview (Alt+7)","Cycles all 8 live looks (Heavy, Bulky, Loose, Overloaded, Leak, Full Soak, Drench, Both, Off). Won't save stains!"},
         {CLEAR_PREVIEW,"Clear live preview","Instantly puts your pants & screen back to normal without cycling through every look."},
         {CYCLE_MESS_TYPE,"Messing style (Auto/Heavy/Bulky/Loose)","Pick whether messing adapts to what you eat/drink, or lock in Heavy Load, Full Blowout, or Loose Mess."},
         {CYCLE_WET_TYPE,"Wetting style (Auto/Leak/Full/Drench)","Pick whether wetting adapts to your drinks, or lock in Damp Leak, Full Soak, or Total Drench."},
-        {PREVIEW,"Timed bowel preview (7s)","Close the menu and stand still for a 7-second staged bowel preview (sound, ramp, reaction)."},
-        {PREVIEW_WET,"Timed bladder preview (7s)","Close the menu and stand still for a 7-second staged wetting preview (sound, cling, pants tint)."},
+        {PREVIEW,"Timed bowel preview (Alt+6, 7s)","Close the menu and stand still for a 7-second staged bowel preview (foley, ramp, reaction)."},
+        {PREVIEW_WET,"Timed bladder preview (Alt+8, 7s)","Close the menu and stand still for a 7-second staged wetting preview (foley, cling, pants tint)."},
         {SHAPE_DOWN,"Tone down garment deform (Alt+[)","Dial pouch sag and volume down by 10% (0% turns garment sculpting off)."},
         {SHAPE_UP,"Boost garment deform (Alt+])","Crank pouch sag and volume up by 10% (all the way up to 200%)."},
         {TOGGLE_MESH,"Toggle 3D pants mesh sculpting","Switch direct 0x4042 pants vertex sculpting (or custom Blender .obj morph) on or off."},
@@ -279,6 +304,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1 *a
 }
 KEROSENE_EXPORT void KEROSENE_CALL kerosene_addon_shutdown(void) {
     menu_api=NULL;
-    hide_ui=menu_open=false;
-    pending=NO_ACTION;
+    atomic_store_explicit(&hide_ui, false, memory_order_release);
+    atomic_store_explicit(&menu_open, false, memory_order_release);
+    atomic_store_explicit(&pending, (int)NO_ACTION, memory_order_release);
 }

@@ -18,17 +18,18 @@ static inline void push_vec(Vec v) {
 void tracking_init(Config *cfg);
 void tracking_reset(void);
 void observe(Sample *p,Ref ped,const Needs *s,Action action,bool gameplay);
+void visual_set_ped(uint64_t a, uint64_t b);
 int visual_write(const BNFrame *frame, BNTelemetry *tel);
 void clothes_clear(uint64_t now);
+void clothes_clear_debuff(void);
 void clothes_init(const Config *cfg);
 void clothes_sample(Needs *s, Ref ped,bool menu,Action button);
 bool clothes_wanted(const Needs *s);
-void clothes_frame(const Needs *s,Ref ped,uint32_t now);
+void clothes_frame(const Needs *s,Ref ped,uint32_t game_ms,uint64_t wall_ms);
 const char *clothes_status(void);
 void react_init(void);
 void react_sample(const Needs *s,Ref ped,bool hide,bool menu,bool preview);
 void draw_subtitle(const Needs *s);
 bool play_foley(unsigned variant);
 bool play_foley_named(const char *prefix, unsigned variant);
-bool voice_play(int who,const char *file,int variant);
 #endif

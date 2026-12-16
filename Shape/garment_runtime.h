@@ -81,14 +81,14 @@ static bool bnGetModDataDir(wchar_t out[1024]) {
 
 // ============================================================================
 //  Part A: Localized gm_l01_* Garment Bone + Weighted Spring Pose Runtime
+//  Separates immutable bind params (Ring<BnBoneSet>) from pose-thread-only
+//  tracking state (BnPoseThreadState) -> zero data race & clean fitPose layering.
 // ============================================================================
 struct BnBoneEnt {
     int spec = -1;
     int bone = -1, slot = -1;
     int parent = -1, pslot = -1;
-    float bt[3] = {}, lt[3] = {};
-    float bs[3] = {1.f, 1.f, 1.f}, ls[3] = {1.f, 1.f, 1.f};
-    bool seen = false, release = false;
+    bool release = false;
 };
 
 struct BnBoneSet {
@@ -103,12 +103,26 @@ struct BnBoneSet {
     uint32_t mess_type = BN_MESS_NONE, wet_type = BN_WET_NONE, mess_stage = 1;
     bool use_spring = false;
     bool retire = false;
-    int64_t last_qpc = 0;
-    bngarment::PouchSpring spring;
     BnBoneEnt e[bngarment::kPantsBoneCount];
 };
 
+struct BnBoneTrack {
+    int bone = -1, slot = -1;
+    float bt[3] = {}, lt[3] = {};
+    float bs[3] = {1.f, 1.f, 1.f}, ls[3] = {1.f, 1.f, 1.f};
+    bool seen = false;
+};
+
+struct BnPoseThreadState {
+    uintptr_t skel = 0;
+    int slots = 0, count = 0;
+    int64_t last_qpc = 0;
+    bngarment::PouchSpring spring;
+    BnBoneTrack tr[bngarment::kPantsBoneCount];
+};
+
 static Ring<BnBoneSet> g_bnBones;
+static BnPoseThreadState g_bnPoseState{};
 static double g_bnQpf = 0.0;
 static std::atomic<int> g_bnRearSign{0};
 
@@ -127,6 +141,33 @@ static bool bnBoneMappingOk(const BnBoneSet& S, int count, const int16_t* map) {
     return true;
 }
 
+/* Called BEFORE fitPose(skel) so Kerosene's fitPose sees its own prior output
+   untouched and never re-captures bnGarmentPose's offset as base pose. */
+static void bnGarmentPrePose(uintptr_t skel) {
+    BnBoneSet* S = g_bnBones.live.load(std::memory_order_acquire);
+    if (!S || S->skel != skel || g_bnPoseState.skel != skel) return;
+    const uintptr_t buf = *reinterpret_cast<uintptr_t*>(skel);
+    const int n = *reinterpret_cast<int32_t*>(skel + 0x1D8);
+    const int count = *reinterpret_cast<int32_t*>(skel + 0x1D4);
+    if (!buf || n != S->slots || n != g_bnPoseState.slots || count != g_bnPoseState.count) return;
+    const int16_t* map = reinterpret_cast<const int16_t*>(buf + size_t(2 * n + 1) * 48);
+    if (!bnBoneMappingOk(*S, count, map)) return;
+    for (int i = 0; i < S->n; ++i) {
+        const BnBoneEnt& e = S->e[i];
+        if (e.spec < 0 || e.spec >= bngarment::kPantsBoneCount || e.slot < 0 || e.slot >= n) continue;
+        BnBoneTrack& tr = g_bnPoseState.tr[e.spec];
+        if (!tr.seen || tr.bone != e.bone || tr.slot != e.slot) continue;
+        float* d = reinterpret_cast<float*>(buf + size_t(e.slot) * 48);
+        if (d[4] == tr.lt[0] && d[5] == tr.lt[1] && d[6] == tr.lt[2]) {
+            d[4] = tr.bt[0]; d[5] = tr.bt[1]; d[6] = tr.bt[2];
+        }
+        if (d[8] == tr.ls[0] && d[9] == tr.ls[1] && d[10] == tr.ls[2]) {
+            d[8] = tr.bs[0]; d[9] = tr.bs[1]; d[10] = tr.bs[2];
+        }
+        tr.seen = false;
+    }
+}
+
 static void bnGarmentPose(uintptr_t skel) {
     BnBoneSet* S = g_bnBones.live.load(std::memory_order_acquire);
     if (!S || S->skel != skel) return;
@@ -136,6 +177,13 @@ static void bnGarmentPose(uintptr_t skel) {
     if (!buf || n != S->slots) return;
     const int16_t* map = reinterpret_cast<const int16_t*>(buf + size_t(2 * n + 1) * 48);
     if (!bnBoneMappingOk(*S, count, map)) return;
+
+    if (g_bnPoseState.skel != skel || g_bnPoseState.slots != n || g_bnPoseState.count != count) {
+        g_bnPoseState = BnPoseThreadState{};
+        g_bnPoseState.skel = skel;
+        g_bnPoseState.slots = n;
+        g_bnPoseState.count = count;
+    }
 
     const auto upd = reinterpret_cast<UpdateFn>(g_base + kSkelUpdate);
     upd(skel);
@@ -160,7 +208,7 @@ static void bnGarmentPose(uintptr_t skel) {
         const float* gcb = has_fb ? (G(S->anchor_cb) + 4) : dummy;
         const float* gcf = has_fb ? (G(S->anchor_cf) + 4) : dummy;
         bngarment::compute_pelvis_basis(gl, gr, gp, gs, has_fb, gcb, gcf, right, back, down);
-        if (has_fb && std::fabs(back[1]) > 0.25f) {
+        if (has_fb && down[2] < -0.85f && right[0] > 0.85f && std::fabs(back[1]) > 0.85f) {
             g_bnRearSign.store(back[1] >= 0.f ? 1 : -1, std::memory_order_relaxed);
         }
 
@@ -172,41 +220,47 @@ static void bnGarmentPose(uintptr_t skel) {
                 QueryPerformanceFrequency(&f);
                 g_bnQpf = double(f.QuadPart);
             }
-            const double dt = S->last_qpc ? double(now.QuadPart - S->last_qpc) / g_bnQpf : 0.0;
-            if (dt <= 0.0 || dt >= 0.002) S->last_qpc = now.QuadPart;
+            const double dt = g_bnPoseState.last_qpc ? double(now.QuadPart - g_bnPoseState.last_qpc) / g_bnQpf : 0.0;
+            if (dt <= 0.0 || dt >= 0.002) g_bnPoseState.last_qpc = now.QuadPart;
             const float* anchor_pt = S->anchor_cb >= 0 ? gcb : gp;
             const float stage_f = S->mess_stage >= 3u ? 1.35f : S->mess_stage == 2u ? 1.18f : 1.0f;
             const float sp_str = S->amount * std::min(1.5f, S->intensity) * stage_f;
-            S->spring.step(anchor_pt, dt, sp_str, S->mess_type, spring_off);
+            g_bnPoseState.spring.step(anchor_pt, dt, sp_str, S->mess_type, spring_off);
         } else {
-            S->spring.reset();
+            g_bnPoseState.spring.reset();
         }
     }
 
     bool wrote = false;
     for (int i = 0; i < S->n; ++i) {
-        BnBoneEnt& e = S->e[i];
-        if (e.slot < 0 || e.slot >= n) continue;
+        const BnBoneEnt& e = S->e[i];
+        if (e.spec < 0 || e.spec >= bngarment::kPantsBoneCount || e.slot < 0 || e.slot >= n) continue;
+        BnBoneTrack& tr = g_bnPoseState.tr[e.spec];
+        if (tr.bone != e.bone || tr.slot != e.slot) {
+            tr = BnBoneTrack{};
+            tr.bone = e.bone;
+            tr.slot = e.slot;
+        }
         float* d = reinterpret_cast<float*>(buf + size_t(e.slot) * 48);
 
         if (e.release || S->retire || !any_active) {
-            if (e.seen && d[4] == e.lt[0] && d[5] == e.lt[1] && d[6] == e.lt[2]) {
-                d[4] = e.bt[0]; d[5] = e.bt[1]; d[6] = e.bt[2];
+            if (tr.seen && d[4] == tr.lt[0] && d[5] == tr.lt[1] && d[6] == tr.lt[2]) {
+                d[4] = tr.bt[0]; d[5] = tr.bt[1]; d[6] = tr.bt[2];
                 wrote = true;
             }
-            if (e.seen && d[8] == e.ls[0] && d[9] == e.ls[1] && d[10] == e.ls[2]) {
-                d[8] = e.bs[0]; d[9] = e.bs[1]; d[10] = e.bs[2];
+            if (tr.seen && d[8] == tr.ls[0] && d[9] == tr.ls[1] && d[10] == tr.ls[2]) {
+                d[8] = tr.bs[0]; d[9] = tr.bs[1]; d[10] = tr.bs[2];
                 wrote = true;
             }
-            e.seen = false;
+            tr.seen = false;
             continue;
         }
 
-        if (!e.seen || d[4] != e.lt[0] || d[5] != e.lt[1] || d[6] != e.lt[2]) {
-            e.bt[0] = d[4]; e.bt[1] = d[5]; e.bt[2] = d[6];
+        if (!tr.seen || d[4] != tr.lt[0] || d[5] != tr.lt[1] || d[6] != tr.lt[2]) {
+            tr.bt[0] = d[4]; tr.bt[1] = d[5]; tr.bt[2] = d[6];
         }
-        if (!e.seen || d[8] != e.ls[0] || d[9] != e.ls[1] || d[10] != e.ls[2]) {
-            e.bs[0] = d[8]; e.bs[1] = d[9]; e.bs[2] = d[10];
+        if (!tr.seen || d[8] != tr.ls[0] || d[9] != tr.ls[1] || d[10] != tr.ls[2]) {
+            tr.bs[0] = d[8]; tr.bs[1] = d[9]; tr.bs[2] = d[10];
         }
 
         float obj_off[3] = {};
@@ -224,14 +278,14 @@ static void bnGarmentPose(uintptr_t skel) {
                 loc_off[a] = std::fabs(P[8 + a]) > 1e-3f ? (loc_off[a] / P[8 + a]) : 0.f;
         }
 
-        const float nt[3] = {e.bt[0] + loc_off[0], e.bt[1] + loc_off[1], e.bt[2] + loc_off[2]};
-        const float ns[3] = {e.bs[0] * sc, e.bs[1] * sc, e.bs[2] * sc};
+        const float nt[3] = {tr.bt[0] + loc_off[0], tr.bt[1] + loc_off[1], tr.bt[2] + loc_off[2]};
+        const float ns[3] = {tr.bs[0] * sc, tr.bs[1] * sc, tr.bs[2] * sc};
         if (!std::isfinite(nt[0] + nt[1] + nt[2] + ns[0] + ns[1] + ns[2])) continue;
         d[4] = nt[0]; d[5] = nt[1]; d[6] = nt[2];
         d[8] = ns[0]; d[9] = ns[1]; d[10] = ns[2];
-        std::memcpy(e.lt, nt, 12);
-        std::memcpy(e.ls, ns, 12);
-        e.seen = true;
+        std::memcpy(tr.lt, nt, 12);
+        std::memcpy(tr.ls, ns, 12);
+        tr.seen = true;
         wrote = true;
     }
 
@@ -287,12 +341,6 @@ static void bnBindBones(uintptr_t ped, float amount, uint32_t mess_type, uint32_
     bind_anchor("gm_l01_c_pelvis_cb", S->anchor_cb_bone, S->anchor_cb);
     bind_anchor("gm_l01_c_pelvis_cf", S->anchor_cf_bone, S->anchor_cf);
 
-    const bool reuse = live && live->skel == S->skel && live->slots == S->slots && live->count == S->count;
-    if (reuse) {
-        S->spring = live->spring;
-        S->last_qpc = live->last_qpc;
-    }
-
     bool taken[2048] = {};
     int bound = 0;
     for (int i = 0; i < bngarment::kPantsBoneCount; ++i) {
@@ -307,14 +355,6 @@ static void bnBindBones(uintptr_t ped, float amount, uint32_t mess_type, uint32_
         if (sl < 0 || sl >= 2048 || taken[sl]) continue;
         taken[sl] = true;
         BnBoneEnt& e = S->e[S->n++];
-        if (reuse) {
-            for (int k = 0; k < live->n; ++k) {
-                if (live->e[k].slot == sl && live->e[k].bone == bi) {
-                    e = live->e[k];
-                    break;
-                }
-            }
-        }
         e.spec = i;
         e.bone = bi;
         e.slot = sl;
@@ -324,7 +364,7 @@ static void bnBindBones(uintptr_t ped, float amount, uint32_t mess_type, uint32_
         ++bound;
     }
 
-    if (!want && (!reuse || S->n == 0)) {
+    if (!want && S->n == 0) {
         g_bnBones.live.store(nullptr, std::memory_order_release);
         g_bnTel.bone_status = 0;
         g_bnTel.bone_count = uint32_t(bound);
@@ -418,27 +458,21 @@ static bool bnTintBareProfileOk() {
     return ok;
 }
 
-static bool bnIsPantsPlace(uint32_t place) {
-    // Verified MetaPed lower-body hashes from Kerosene metaped.cpp
-    return place == 0x1D4C528Au || // pants
-           place == 0xC9A23663u || // altpants
-           place == 0xAED56539u || // proxypants
-           place == 0x917311A8u || // shorts
-           place == 0x49C12CE0u || // altshorts
-           place == 0xF5D208E9u || // proxyshorts
-           place == 0xA0E3AB7Fu || // skirts
-           place == 0xDAB87ACEu || // altskirts
-           place == 0xFC364CF7u || // proxyskirts
-           place == 0xF6D4976Du || // cycling
-           place == 0xE067789Fu || // dress
-           place == 0xF6DA9DB6u || // altdress
-           place == 0x98647411u || // proxydress
-           place == 0x768BC00Au || // undies
-           place == 0x3E3E663Eu || // altundies
-           place == 0xC78A7E1Bu || // proxyundies
-           place == 0x1FA32872u || // swimsuit
-           place == 0x12E116B2u || // altswimsuit
-           place == 0xDBF778A1u;   // proxyswimsuit
+static int bnLowerPlaceRank(uint32_t place) {
+    // 2 = outer pants/shorts/skirts/dress/swimsuit, 1 = undies fallback, 0 = other
+    switch (place) {
+    case 0x1D4C528Au: case 0xC9A23663u: case 0xAED56539u:
+    case 0x917311A8u: case 0x49C12CE0u: case 0xF5D208E9u:
+    case 0xA0E3AB7Fu: case 0xDAB87ACEu: case 0xFC364CF7u:
+    case 0xF6D4976Du:
+    case 0xE067789Fu: case 0xF6DA9DB6u: case 0x98647411u:
+    case 0x1FA32872u: case 0x12E116B2u: case 0xDBF778A1u:
+        return 2;
+    case 0x768BC00Au: case 0x3E3E663Eu: case 0xC78A7E1Bu:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 static uint32_t bnUnpackBgr(uint32_t v) {
@@ -529,6 +563,32 @@ static uintptr_t bnFindDonorPreset(uintptr_t handler, uintptr_t list, uintptr_t 
     return 0;
 }
 
+static bool bnTintSlotStillLive(uintptr_t live_ped, const BnTintSlot& ap) {
+    if (!live_ped || live_ped != ap.ped || ap.slot >= 64) return false;
+    auto plain = [](uint64_t v) { return v >= 0x10000 && v < 0x00007FFFFFFFFFFFull && !(v & 7); };
+    uint64_t handler = 0, app = 0, list = 0, render = 0;
+    uint32_t count = 0;
+    if (!bnCopyMem(&handler, live_ped + 0x28, 8) || uintptr_t(handler) != ap.handler ||
+        !bnCopyMem(&app, uintptr_t(handler) + 0x150, 8) || !plain(app) ||
+        !bnCopyMem(&count, uintptr_t(app) + 0x1C, 4) || ap.slot >= count || count > 64 ||
+        !bnCopyMem(&list, uintptr_t(app) + 0x20, 8) || !plain(list) ||
+        !bnCopyMem(&render, uintptr_t(handler) + 0x300, 8) || uintptr_t(render) != ap.render)
+        return false;
+    const uintptr_t rec = uintptr_t(list) + size_t(ap.slot) * 0x110;
+    uint32_t item = 0, place = 0, gate = 0, offset = 0;
+    uint64_t preset = 0;
+    uint8_t ready = 0;
+    if (!bnCopyMem(&item, rec + 0x10, 4) || !bnCopyMem(&place, rec + 0x1C, 4) ||
+        !bnCopyMem(&gate, uintptr_t(handler) + 0x318 + size_t(ap.slot) * 4, 4) ||
+        !bnCopyMem(&offset, uintptr_t(render) + size_t(ap.slot) * 128 + 0x74, 4) ||
+        !bnCopyMem(&preset, rec + 0x08, 8) || !bnCopyMem(&ready, rec + 0x26, 1))
+        return false;
+    if (!gate || item != ap.item || place != ap.place) return false;
+    if (ap.route == BN_TINT_BARE)
+        return preset == 0 && bnTintOwnedBlock(ap.ped, ap.slot, ap.item, offset);
+    return uintptr_t(preset) == ap.preset && ready == 1;
+}
+
 static bool bnFindPantsTintSlot(uintptr_t ped, BnTintSlot& out, bool diag_dump) {
     out = BnTintSlot{};
     auto plain = [](uint64_t v) { return v >= 0x10000 && v < 0x00007FFFFFFFFFFFull && !(v & 7); };
@@ -549,8 +609,8 @@ static bool bnFindPantsTintSlot(uintptr_t ped, BnTintSlot& out, bool diag_dump) 
     };
 
     const uint32_t limit = std::min(count, mcount);
-    BnTintSlot bare_fallback{};
-    bool has_bare = false;
+    BnTintSlot best{};
+    int best_score = 0;
 
     for (uint32_t i = 0; i < limit; ++i) {
         const uintptr_t rec = uintptr_t(list) + size_t(i) * 0x110;
@@ -558,24 +618,27 @@ static bool bnFindPantsTintSlot(uintptr_t ped, BnTintSlot& out, bool diag_dump) 
         uint64_t preset = 0, table = 0, colours = 0;
         uint8_t wear = 0, blend = 0, ready = 0;
         if (!bnCopyMem(&item, rec + 0x10, 4) || !bnCopyMem(&place, rec + 0x1C, 4)) continue;
-        if (!item || item == 0xFFFFFFFFu || !bnIsPantsPlace(place)) continue;
+        const int rank = bnLowerPlaceRank(place);
+        if (!item || item == 0xFFFFFFFFu || rank == 0) continue;
 
-        bnCopyMem(&gate, uintptr_t(handler) + 0x318 + size_t(i) * 4, 4);
-        bnCopyMem(&offset, uintptr_t(render) + size_t(i) * 128 + 0x74, 4);
-        bnCopyMem(&preset, rec + 0x08, 8);
-        bnCopyMem(&wear, rec + 0x24, 1);
-        bnCopyMem(&blend, rec + 0x25, 1);
-        bnCopyMem(&ready, rec + 0x26, 1);
+        if (!bnCopyMem(&gate, uintptr_t(handler) + 0x318 + size_t(i) * 4, 4) ||
+            !bnCopyMem(&offset, uintptr_t(render) + size_t(i) * 128 + 0x74, 4) ||
+            !bnCopyMem(&preset, rec + 0x08, 8) ||
+            !bnCopyMem(&wear, rec + 0x24, 1) ||
+            !bnCopyMem(&blend, rec + 0x25, 1) ||
+            !bnCopyMem(&ready, rec + 0x26, 1))
+            continue;
 
         if (diag_dump) {
-            util::log("bn6 tint slot %u: item=%08X place=%08X gate=%u ready=%u offset=%u preset=%p",
-                      i, item, place, gate, unsigned(ready), offset, reinterpret_cast<void*>(preset));
+            util::log("bn6 tint slot %u: item=%08X place=%08X rank=%d gate=%u ready=%u offset=%u preset=%p",
+                      i, item, place, rank, gate, unsigned(ready), offset, reinterpret_cast<void*>(preset));
         }
         if (!gate) continue;
 
         // Route 2 (Modmee bare / borrow): piece has no stock material preset (preset == 0).
         if (preset == 0) {
-            if (!bnTintBareProfileOk()) continue;
+            const int score = (rank == 2) ? 3 : 1;
+            if (score <= best_score || !bnTintBareProfileOk()) continue;
             if (offset != 0 && !bnTintOwnedBlock(ped, i, item, offset)) continue;
             uint64_t piece_model = 0;
             for (int off_m : {48, 24, 0}) {
@@ -586,25 +649,27 @@ static bool bnFindPantsTintSlot(uintptr_t ped, BnTintSlot& out, bool diag_dump) 
                 }
             }
             if (!piece_model || bnKeepsBlock(uintptr_t(piece_model)) != 0) continue;
-            if (!has_bare) {
-                bare_fallback.ped = ped;
-                bare_fallback.handler = uintptr_t(handler);
-                bare_fallback.render = uintptr_t(render);
-                bare_fallback.preset = 0;
-                bare_fallback.donor = bnFindDonorPreset(uintptr_t(handler), uintptr_t(list), uintptr_t(render), limit);
-                bare_fallback.slot = i;
-                bare_fallback.item = item;
-                bare_fallback.place = place;
-                bare_fallback.offset = offset;
-                bare_fallback.wear = wear;
-                bare_fallback.blend = blend;
-                bare_fallback.route = BN_TINT_BARE;
-                bare_fallback.orig_rgb = 0x808080u;
-                has_bare = true;
-            }
+            BnTintSlot cand{};
+            cand.ped = ped;
+            cand.handler = uintptr_t(handler);
+            cand.render = uintptr_t(render);
+            cand.preset = 0;
+            cand.donor = bnFindDonorPreset(uintptr_t(handler), uintptr_t(list), uintptr_t(render), limit);
+            cand.slot = i;
+            cand.item = item;
+            cand.place = place;
+            cand.offset = offset;
+            cand.wear = wear;
+            cand.blend = blend;
+            cand.route = BN_TINT_BARE;
+            cand.orig_rgb = 0x808080u;
+            best = std::move(cand);
+            best_score = score;
             continue;
         }
 
+        const int score = (rank == 2) ? 4 : 2;
+        if (score <= best_score) continue;
         const bool offset_ok = offset > 0 && (offset % 0xF00u) == 0 && offset < 320u * 0xF00u;
         if (ready != 1 || !offset_ok || !plain(preset)) continue;
         if (!bnCopyMem(&table, uintptr_t(preset) + 0x08, 8) || !plain(table)) continue;
@@ -638,37 +703,40 @@ static bool bnFindPantsTintSlot(uintptr_t ped, BnTintSlot& out, bool diag_dump) 
             }
         }
 
-        out.ped = ped;
-        out.handler = uintptr_t(handler);
-        out.render = uintptr_t(render);
-        out.preset = uintptr_t(preset);
-        out.table = uintptr_t(table);
-        out.colours = uintptr_t(colours);
-        out.slot = i;
-        out.item = item;
-        out.place = place;
-        out.size = size;
-        out.flags = flags;
-        out.offset = offset;
-        out.wear = wear;
-        out.blend = blend;
-        out.route = has_live ? BN_TINT_LAYERED : BN_TINT_FORCED;
-        out.orig_rgb = base_rgb;
-        out.orig_params = std::move(params);
-        return true;
+        BnTintSlot cand{};
+        cand.ped = ped;
+        cand.handler = uintptr_t(handler);
+        cand.render = uintptr_t(render);
+        cand.preset = uintptr_t(preset);
+        cand.table = uintptr_t(table);
+        cand.colours = uintptr_t(colours);
+        cand.slot = i;
+        cand.item = item;
+        cand.place = place;
+        cand.size = size;
+        cand.flags = flags;
+        cand.offset = offset;
+        cand.wear = wear;
+        cand.blend = blend;
+        cand.route = has_live ? BN_TINT_LAYERED : BN_TINT_FORCED;
+        cand.orig_rgb = base_rgb;
+        cand.orig_params = std::move(params);
+        best = std::move(cand);
+        best_score = score;
+        if (best_score == 4) break;
     }
-    if (has_bare) {
-        out = std::move(bare_fallback);
+    if (best_score > 0) {
+        out = std::move(best);
         return true;
     }
     return false;
 }
 
-static void bnTintRestore(const char* why) {
+static void bnTintRestore(const char* why, uintptr_t live_ped, bool quiet_unload = false) {
     if (!g_bnTintActive) return;
-    if (bnTintProfileOk() && g_bnTintApplied.handler) {
+    if (bnTintProfileOk() && bnTintSlotStillLive(live_ped, g_bnTintApplied)) {
         if (g_bnTintApplied.route == BN_TINT_BARE) {
-            if (bnTintBareProfileOk() && g_bnTintApplied.render && g_bnTintApplied.slot < 64) {
+            if (bnTintBareProfileOk()) {
                 bnCallTintStore(g_base + 0x4D3920, g_bnTintApplied.handler + 0x2F0, g_bnTintApplied.slot);
                 bnCallTintStore(g_base + 0x4D3910, g_bnTintApplied.render, g_bnTintApplied.slot);
                 uint32_t saved_wrinkle = 0xFFFFFFFFu, cur_wrinkle = 0;
@@ -677,13 +745,18 @@ static void bnTintRestore(const char* why) {
                     saved_wrinkle != 0xFFFFFFFFu && bnCopyMem(&cur_wrinkle, wrinkle_at, 4) && cur_wrinkle == 0xFFFFFFFFu) {
                     bnWriteU32(wrinkle_at, saved_wrinkle);
                 }
-                util::log("bn6 tint: restored bare pants slot %u item %08X (%s)", g_bnTintApplied.slot, g_bnTintApplied.item, why);
+                if (!quiet_unload)
+                    util::log("bn6 tint: restored bare pants slot %u item %08X (%s)", g_bnTintApplied.slot, g_bnTintApplied.item, why);
             }
         } else if (g_bnTintApplied.preset) {
             bnCallTintRequest(g_base + 0x4D36F0, g_bnTintApplied.handler, g_bnTintApplied.slot,
                               g_bnTintApplied.preset, g_bnTintApplied.wear, g_bnTintApplied.blend);
-            util::log("bn6 tint: restored pants slot %u item %08X (%s)", g_bnTintApplied.slot, g_bnTintApplied.item, why);
+            if (!quiet_unload)
+                util::log("bn6 tint: restored pants slot %u item %08X (%s)", g_bnTintApplied.slot, g_bnTintApplied.item, why);
         }
+    } else {
+        uint32_t unused = 0;
+        bnTintDisown(g_bnTintApplied.ped, g_bnTintApplied.slot, g_bnTintApplied.item, unused);
     }
     g_bnTintActive = false;
     g_bnTintApplied = BnTintSlot{};
@@ -697,7 +770,7 @@ static void bnTintTick(uintptr_t ped, int who, float mess_amount, uint32_t mess_
                            (wet_amount > 0.f && wet_type != BN_WET_NONE)) &&
                           intensity > 0.f && (flags & BN_FLAG_TINT) != 0;
     if (!ped || who < 0 || !want_any) {
-        if (g_bnTintActive) bnTintRestore(!ped || who < 0 ? "actor unavailable" : "cleaned / off");
+        if (g_bnTintActive) bnTintRestore(!ped || who < 0 ? "actor unavailable" : "cleaned / off", ped);
         g_bnTel.tint_status = 0;
         return;
     }
@@ -707,14 +780,14 @@ static void bnTintTick(uintptr_t ped, int who, float mess_amount, uint32_t mess_
     }
     BnTintSlot cur;
     if (!bnFindPantsTintSlot(ped, cur, diag_dump)) {
-        if (g_bnTintActive) bnTintRestore("pants piece changed");
+        if (g_bnTintActive) bnTintRestore("pants piece changed", ped);
         g_bnTel.tint_status = -2;
         return;
     }
     if (g_bnTintActive && (cur.ped != g_bnTintApplied.ped || cur.slot != g_bnTintApplied.slot ||
                            cur.item != g_bnTintApplied.item || cur.preset != g_bnTintApplied.preset ||
                            cur.route != g_bnTintApplied.route)) {
-        bnTintRestore("equipped different pants");
+        bnTintRestore("equipped different pants", ped);
     }
 
     const uint32_t target_rgb = bngarment::compute_pants_tint_rgb(
@@ -864,8 +937,12 @@ static std::vector<BnMeshPiece> g_bnPieces;
 static std::map<uintptr_t, BnMeshBackup> g_bnMine;
 static std::map<uintptr_t, uint64_t> g_bnLost;
 static uintptr_t g_bnMeshPed = 0;
+static int g_bnMeshWho = -1;
 static double g_bnMeshNextScan = 0.0;
 static double g_bnMeshQuietUntil = 0.0;
+static double g_bnLastFrameNow = 0.0;
+static bool g_bnPendingExport = false;
+static bool g_bnPendingReload = false;
 
 // Cached optional Blender-sculpted morph target loaded from BathroomNeeds\pants_morph_*.obj
 static uint64_t g_bnMorphPieceId = 0;
@@ -895,16 +972,21 @@ static bool bnLoadMorphObj(uint64_t piece_id, uint32_t mess_type, uint32_t expec
     std::vector<double> verts;
     verts.reserve(size_t(expected_verts) * 3);
     char line[256];
+    bool bad_coord = false;
     while (std::fgets(line, sizeof line, f)) {
         if (line[0] == 'v' && line[1] == ' ') {
             double x = 0, y = 0, z = 0;
             if (std::sscanf(line + 2, "%lf %lf %lf", &x, &y, &z) == 3 && std::isfinite(x + y + z)) {
+                if (std::fabs(x) > 4.0 || std::fabs(y) > 4.0 || std::fabs(z) > 4.0) {
+                    bad_coord = true;
+                    break;
+                }
                 verts.push_back(x); verts.push_back(y); verts.push_back(z);
             }
         }
     }
     std::fclose(f);
-    if (verts.size() == size_t(expected_verts) * 3) {
+    if (!bad_coord && verts.size() == size_t(expected_verts) * 3) {
         g_bnMorphVerts = std::move(verts);
         util::log("bn6 morph: loaded custom Blender morph for piece %016llX (%u verts)",
                   static_cast<unsigned long long>(piece_id), expected_verts);
@@ -1212,17 +1294,17 @@ static void bnBuildGarmentPieces(const std::vector<BnMeshCand>& cands, std::vect
     }
 }
 
+static bool g_bnRealGap = false;
+
 static void bnMeshTick(uintptr_t ped, int who, double now, float amount, float intensity, uint32_t flags, bool diag_dump) {
     // Handle one-shot commands from BathroomNeeds.asi (Equip Showcase Sweatpants / Export .obj / Reload Morph)
-    bool want_export = false;
-    bool force_reapply = false;
     const uint32_t cseq = g_bnRx.cmdSeq();
     if (cseq && cseq != g_bnLastCmdSeq && ped && who >= 0) {
         g_bnLastCmdSeq = cseq;
         const uint32_t code = g_bnRx.cmdCode();
         if (code == BN_CMD_EQUIP_HERO) {
             if (!g_bnMine.empty()) bnMeshRestoreAll("equip showcase pants");
-            bnTintRestore("equip showcase pants");
+            bnTintRestore("equip showcase pants", ped);
             // Verified 1.0.2.1 catalog items (Kerosene wardrobe_catalog.inc):
             // Jason: 0xBD4DF054 Classic Joggers (Light Gray Heather Melange)
             // Lucia: 0xF5DB24BE Terry Sweatpants (Light Gray Heather Melange)
@@ -1234,49 +1316,53 @@ static void bnMeshTick(uintptr_t ped, int who, double now, float amount, float i
             g_bnMeshNextScan = 0.0;
             return;
         } else if (code == BN_CMD_EXPORT_OBJ) {
-            want_export = true;
+            g_bnPendingExport = true;
         } else if (code == BN_CMD_RELOAD_MORPH) {
             g_bnMorphChecked = false;
             g_bnMorphVerts.clear();
-            force_reapply = true;
+            g_bnPendingReload = true;
             util::log("bn6 morph: reload requested");
         }
     }
 
-    const float wet_amount = who >= 0 ? g_bnRx.wetAmount(who) : 0.f;
-    const uint32_t mess_type = who >= 0 ? g_bnRx.messType() : BN_MESS_NONE;
-    const uint32_t wet_type = who >= 0 ? g_bnRx.wetType() : BN_WET_NONE;
-    const uint32_t mess_stage = who >= 0 ? g_bnRx.messStage() : 1u;
-    const bool want_mess = amount > 0.f && mess_type != BN_MESS_NONE;
-    const bool want_wet = wet_amount > 0.f && wet_type != BN_WET_NONE;
-    const bool want = (want_mess || want_wet) && intensity > 0.f && (flags & BN_FLAG_MESH) != 0;
-    const bool may_widen = (flags & BN_FLAG_WIDEN_BOX) != 0;
+    const bool gap = g_bnRealGap;
+    g_bnRealGap = false;
 
-    // Run pants-only material darkening independently of mesh sculpting (zero global wetness).
-    bnTintTick(ped, who, want_mess ? amount : 0.f, mess_type, mess_stage,
-               want_wet ? wet_amount : 0.f, wet_type, intensity, flags, diag_dump);
-
-    static double last_tick = 0.0;
-    const bool gap = last_tick > 0.0 && (now - last_tick > 1.5);
-    last_tick = now;
-
-    static int g_bnMeshWho = -1;
     if (gap || !ped || who < 0) {
+        const bool had_any = !g_bnMine.empty() || g_bnTintActive;
+        if (g_bnTintActive) bnTintRestore(gap ? "time gap / reload" : "actor unavailable", ped);
         if (!g_bnMine.empty()) bnMeshRestoreAll(gap ? "time gap / reload" : "actor unavailable");
-        if (gap) g_bnMeshQuietUntil = now + 4.0;
+        if (gap && had_any) g_bnMeshQuietUntil = now + 3.0;
         g_bnMeshPed = ped;
         g_bnMeshWho = who;
         return;
     }
     if (ped != g_bnMeshPed || who != g_bnMeshWho) {
         const bool had_ped = g_bnMeshPed != 0;
+        if (g_bnTintActive) bnTintRestore(ped != g_bnMeshPed ? "ped changed" : "actor changed", ped);
         if (!g_bnMine.empty()) bnMeshRestoreAll(ped != g_bnMeshPed ? "ped changed" : "actor changed");
+        g_bnRearSign.store(0, std::memory_order_relaxed);
         g_bnMeshPed = ped;
         g_bnMeshWho = who;
         if (had_ped && ped != 0) g_bnMeshQuietUntil = now + 2.0;
         g_bnMeshNextScan = 0.0;
     }
     if (now < g_bnMeshQuietUntil) return;
+
+    const float wet_amount = g_bnRx.wetAmount(who);
+    const uint32_t mess_type = g_bnRx.messType();
+    const uint32_t wet_type = g_bnRx.wetType();
+    const uint32_t mess_stage = g_bnRx.messStage();
+    const bool want_mess = amount > 0.f && mess_type != BN_MESS_NONE;
+    const bool want_wet = wet_amount > 0.f && wet_type != BN_WET_NONE;
+    const bool want = (want_mess || want_wet) && intensity > 0.f && (flags & BN_FLAG_MESH) != 0;
+    const bool may_widen = (flags & BN_FLAG_WIDEN_BOX) != 0;
+    const bool want_export = g_bnPendingExport;
+    const bool force_reapply = g_bnPendingReload;
+
+    // Run pants-only material darkening independently of mesh sculpting (zero global wetness).
+    bnTintTick(ped, who, want_mess ? amount : 0.f, mess_type, mess_stage,
+               want_wet ? wet_amount : 0.f, wet_type, intensity, flags, diag_dump);
 
     if (!want && g_bnMine.empty() && !diag_dump && !want_export) {
         g_bnTel.mesh_status = 0;
@@ -1350,9 +1436,11 @@ static void bnMeshTick(uintptr_t ped, int who, double now, float amount, float i
     }
 
     if (want_export) {
+        g_bnPendingExport = false;
         if (target) bnExportPantsObj(*target);
         else util::toast("No pants mesh detected to export yet.");
     }
+    g_bnPendingReload = false;
 
     for (BnMeshPiece& p : g_bnPieces) {
         if (&p != target && std::any_of(p.lods.begin(), p.lods.end(), [](const BnMeshLod& l) { return l.mine; }))
@@ -1385,7 +1473,9 @@ static void bnMeshTick(uintptr_t ped, int who, double now, float amount, float i
                     ((int(mess_type) & 3) << 16) | ((int(wet_type) & 3) << 18) |
                     ((int(mess_stage) & 3) << 20);
     if (target->applied_step == sig && target->applied_widen == may_widen && !diag_dump && !force_reapply) {
-        g_bnTel.mesh_status = (g_bnMorphVerts.size() == size_t(target->lods[0].n) * 3 && want_mess) ? 2 : 1;
+        const bool morph_match = want_mess && g_bnMorphPieceId == target->id && g_bnMorphType == mess_type &&
+                                 g_bnMorphVerts.size() == size_t(target->lods[0].n) * 3;
+        g_bnTel.mesh_status = morph_match ? 2 : 1;
         return;
     }
 
@@ -1404,7 +1494,10 @@ static void bnMeshTick(uintptr_t ped, int who, double now, float amount, float i
         if (!bngarment::build_mesh_words(L.orig_hdr, L.orig,
                                          want_mess ? amount : 0.f, mess_type, mess_stage,
                                          want_wet ? wet_amount : 0.f, wet_type,
-                                         intensity, may_widen, words, hdr, st, morph_ptr, rear_hint)) continue;
+                                         intensity, may_widen, words, hdr, st, morph_ptr, rear_hint)) {
+            if (L.mine) bnPutLod(L, L.orig, L.orig_hdr, "lod zeroed");
+            continue;
+        }
         if (bnPutLod(L, words, hdr, "pants deform")) {
             ++done;
             if (li == 0) {
@@ -1440,6 +1533,12 @@ static float g_bnBoundInt = -1.f;
 static uint32_t g_bnBoundTypes = 0xFFFFFFFFu;
 static uint32_t g_bnBoundFlags = 0xFFFFFFFFu;
 
+static void bnClearLiveBones() {
+    g_bnBones.live.store(nullptr, std::memory_order_release);
+    g_bnBoundPed = 0;
+    g_bnBoundWho = -1;
+}
+
 static bool bnWantsBones(int who) {
     return (g_bnRx.amount(who) > 0.f || g_bnRx.wetAmount(who) > 0.f) && (g_bnRx.flags() & BN_FLAG_BONES) != 0;
 }
@@ -1447,7 +1546,8 @@ static bool bnHasLiveBones() {
     return g_bnBones.live.load(std::memory_order_acquire) != nullptr;
 }
 static bool bnWantsAny() {
-    return (g_bnRx.cmdSeq() != g_bnLastCmdSeq) ||
+    return (g_bnRx.cmdSeq() != 0 && g_bnRx.cmdSeq() != g_bnLastCmdSeq) ||
+           g_bnPendingExport || g_bnPendingReload ||
            (g_bnRx.frame.who >= 0 && (g_bnRx.frame.amount > 0.f || g_bnRx.frame.wet_amount > 0.f) &&
             g_bnRx.frame.intensity > 0.f && (g_bnRx.frame.flags & (BN_FLAG_BONES | BN_FLAG_MESH | BN_FLAG_TINT)) != 0);
 }
@@ -1477,13 +1577,17 @@ static void bnBonesSyncInner(uintptr_t ped, int who, bool diag_dump) {
         const float inten = g_bnRx.intensity();
         const uint32_t fl = g_bnRx.flags();
         bnBindBones(ped, amt, g_bnRx.messType(), g_bnRx.messStage(), wet, g_bnRx.wetType(), inten, fl, diag_dump);
-        g_bnBoundPed = ped;
-        g_bnBoundWho = who;
-        g_bnBoundAmt = amt;
-        g_bnBoundWet = wet;
-        g_bnBoundInt = inten;
-        g_bnBoundTypes = bnPackTypes();
-        g_bnBoundFlags = fl & (BN_FLAG_BONES | BN_FLAG_SPRING | BN_FLAG_DIAG);
+        if (!bnWantsBones(who) || bnHasLiveBones()) {
+            g_bnBoundPed = ped;
+            g_bnBoundWho = who;
+            g_bnBoundAmt = amt;
+            g_bnBoundWet = wet;
+            g_bnBoundInt = inten;
+            g_bnBoundTypes = bnPackTypes();
+            g_bnBoundFlags = fl & (BN_FLAG_BONES | BN_FLAG_SPRING | BN_FLAG_DIAG);
+        } else {
+            g_bnBoundPed = 0;
+        }
     } catch (...) {
         g_bnTel.bone_status = -1;
     }
@@ -1494,7 +1598,7 @@ static void bnBonesSync(uintptr_t ped, int who, bool diag_dump) {
     __try {
         bnBonesSyncInner(ped, who, diag_dump);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        g_bnBones.live.store(nullptr, std::memory_order_release);
+        bnClearLiveBones();
         g_bnTel.bone_status = -1;
         ++g_bnRuntimeFaults;
         util::log("bn6 guard: caught SEH fault in bnBonesSync (count=%d) — Kerosene menu kept alive", g_bnRuntimeFaults);
@@ -1520,7 +1624,9 @@ static void bnMeshTickSafe(uintptr_t ped, int who, double now, float amount, flo
     }
 }
 
-static void bnPollIpc() {
+static void bnPollIpc(double now) {
+    if (g_bnLastFrameNow > 0.0 && (now - g_bnLastFrameNow > 1.5)) g_bnRealGap = true;
+    g_bnLastFrameNow = now;
     __try {
         BNFrame packet{};
         packet.who = -1;
@@ -1538,23 +1644,75 @@ static bool bnConsumeDiag() {
     }
     return false;
 }
+static void bnGarmentOffInner(bool close_ipc) {
+    try {
+        bnClearLiveBones();
+        bnTintRestore("off / unload", uintptr_t(pedObject()));
+        bnMeshRestoreAll("off / unload");
+        g_bnTintOwned.clear();
+        g_bnLost.clear();
+        g_bnMorphChecked = false;
+        g_bnMorphVerts.clear();
+        g_bnMeshQuietUntil = 0.0;
+        g_bnMeshNextScan = 0.0;
+        g_bnMeshPed = 0;
+        g_bnMeshWho = -1;
+        g_bnLastFrameNow = 0.0;
+        g_bnRealGap = false;
+        g_bnPendingExport = false;
+        g_bnPendingReload = false;
+        g_bnRearSign.store(0, std::memory_order_relaxed);
+        g_bnRx = bngarment::Receiver{};
+        g_bnTel = BNTelemetry{};
+        g_bnBoundAmt = -1.f;
+        g_bnBoundWet = -1.f;
+        g_bnBoundInt = -1.f;
+        g_bnBoundTypes = 0xFFFFFFFFu;
+        g_bnBoundFlags = 0xFFFFFFFFu;
+        g_bnRuntimeFaults = 0;
+        if (close_ipc) bn_close();
+    } catch (...) {
+    }
+}
 static void bnGarmentOff(bool close_ipc) {
-    g_bnBones.live.store(nullptr, std::memory_order_release);
-    bnTintRestore("off / unload");
-    bnMeshRestoreAll("off / unload");
-    g_bnTintOwned.clear();
-    g_bnRx = bngarment::Receiver{};
-    g_bnTel = BNTelemetry{};
-    g_bnMeshPed = 0;
-    g_bnBoundPed = 0;
-    g_bnBoundWho = -1;
-    g_bnBoundAmt = -1.f;
-    g_bnBoundWet = -1.f;
-    g_bnBoundInt = -1.f;
-    g_bnBoundTypes = 0xFFFFFFFFu;
-    g_bnBoundFlags = 0xFFFFFFFFu;
-    g_bnRuntimeFaults = 0;
-    if (close_ipc) bn_close();
+    __try {
+        bnGarmentOffInner(close_ipc);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        bnClearLiveBones();
+    }
+}
+static void bnShutdownUnloadInner() {
+    try {
+        bnClearLiveBones();
+        if (g_bnTintActive && g_bnTintApplied.route == BN_TINT_BARE) {
+            bnTintRestore("unload", g_bnTintApplied.ped, true);
+        }
+        for (BnMeshPiece& P : g_bnPieces) {
+            for (BnMeshLod& L : P.lods) {
+                if (L.mine) {
+                    const bool hdr_changed = std::memcmp(L.orig_hdr, L.cur_hdr, 0x80) != 0;
+                    if (bnHolds(L, L.cur_hdr, L.cur)) {
+                        bnWriteMem(L.at + 0x80, L.orig.data(), size_t(L.n) * 8);
+                        if (hdr_changed) {
+                            bnWriteMem(L.at + 0x60, L.orig_hdr + 0x60, 12);
+                            bnWriteMem(L.at + 0x70, L.orig_hdr + 0x70, 12);
+                        }
+                    }
+                    L.mine = false;
+                }
+            }
+        }
+        g_bnPieces.clear();
+        g_bnMine.clear();
+        bn_close();
+    } catch (...) {
+    }
+}
+static void bnShutdownUnload() {
+    __try {
+        bnShutdownUnloadInner();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
 }
 
 #endif // _WIN32 && _MSC_VER

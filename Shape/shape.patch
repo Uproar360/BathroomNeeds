@@ -42,9 +42,10 @@ index 73e38b1..f265c36 100644
  // ---- the callbacks the stubs call --------------------------------------------------------------
  std::atomic<int> g_poseFault{0};  // 1: a fault inside the pose callback switched the pose features off
  void poseCallback(uintptr_t skel) {
-@@ -1414,10 +1419,12 @@ void poseCallback(uintptr_t skel) {
+@@ -1414,10 +1419,13 @@ void poseCallback(uintptr_t skel) {
          facePose(skel);
          bouncePose(skel);
++        bnGarmentPrePose(skel);
          fitPose(skel);
 +        bnGarmentPose(skel);
      } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -55,7 +56,7 @@ index 73e38b1..f265c36 100644
          g_hlOff.store(0);
          g_poseFault.store(1);
      }
-@@ -1567,11 +1574,12 @@ void applyBody(uintptr_t ped, const Shape& sh, double now) {
+@@ -1567,11 +1575,12 @@ void applyBody(uintptr_t ped, const Shape& sh, double now) {
  
  // The pose features (face, bounce, fit, standing): bound again when a value changed, and once a second if the
  // skeleton changed (a load, a model change, other clothes).
@@ -70,7 +71,7 @@ index 73e38b1..f265c36 100644
      if (!need) {
          if (g_face.live.load() || g_bounce.live.load() || g_fit.live.load() || g_hlOff.load() != 0) {
              g_face.live.store(nullptr);
-@@ -1579,9 +1587,14 @@ void applyPose(uintptr_t ped, const Shape& sh, double now, bool changed) {
+@@ -1579,9 +1588,14 @@ void applyPose(uintptr_t ped, const Shape& sh, double now, bool changed) {
              g_fit.live.store(nullptr);
              g_hlOff.store(0);
          }
@@ -86,7 +87,7 @@ index 73e38b1..f265c36 100644
      if (!g_poseOk) {
          // a game thread can be inside the routine's first bytes at that moment: tried again a few times, 5 s apart
          if (now < g_poseRetryAt) return;
-@@ -1610,7 +1623,7 @@ void applyPose(uintptr_t ped, const Shape& sh, double now, bool changed) {
+@@ -1610,7 +1624,7 @@ void applyPose(uintptr_t ped, const Shape& sh, double now, bool changed) {
          } else
              util::log("bodyshape: standing height: hair and lashes may not follow a taller body: %s", why.c_str());
      }
@@ -95,7 +96,7 @@ index 73e38b1..f265c36 100644
      if (now >= g_nextBind) {
          g_nextBind = now + 1.0;
          Skel s;
-@@ -1623,11 +1636,12 @@ void applyPose(uintptr_t ped, const Shape& sh, double now, bool changed) {
+@@ -1623,11 +1637,12 @@ void applyPose(uintptr_t ped, const Shape& sh, double now, bool changed) {
      if (!again) return;
      // a drag moves a slider every frame: bind at most every 100 ms (the ring's set a pose thread still reads is safe)
      static double lastBind = -1;
@@ -109,19 +110,19 @@ index 73e38b1..f265c36 100644
      if (!ok && !g_said) {
          g_said = true;
          util::log("bodyshape: this body has no skeleton to shape yet (loading?): tried again in a second");
-@@ -1678,9 +1692,10 @@ void tick(double now) {
+@@ -1678,9 +1693,10 @@ void tick(double now) {
          util::log("bodyshape: a fault inside the game's pose: face, fit, bounce and standing are off until you restart");
          util::toast("Body Shape: face, fit and bounce switched off after a fault (ViceHook.log)");
      }
-+    bnPollIpc();
++    bnPollIpc(now);
      // Nothing set for either character and nothing of ours on the game: nothing to do (not even asking who is played).
      if (!anyActive(g_s[0]) && !anyActive(g_s[1]) && g_written.empty() && !g_sizeWritten && !g_face.live.load() && !g_bounce.live.load() &&
 -        !g_fit.live.load() && g_hlOff.load() == 0)
-+        !g_fit.live.load() && g_hlOff.load() == 0 && !bnWantsAny() && !bnHasAnyApplied() && g_bnRx.diagSeq() == g_bnLastDiagSeq)
++        !g_fit.live.load() && g_hlOff.load() == 0 && !bnWantsAny() && !bnHasAnyApplied() && (g_bnRx.diagSeq() == 0 || g_bnRx.diagSeq() == g_bnLastDiagSeq))
          return;
      const int who = playedWho();
      const int was = g_who;
-@@ -1693,17 +1708,23 @@ void tick(double now) {
+@@ -1693,17 +1709,24 @@ void tick(double now) {
          if (ours) ui::refresh();
      }
      if (who < 0) {  // another model: its skeleton isn't shaped
@@ -130,7 +131,7 @@ index 73e38b1..f265c36 100644
              g_face.live.store(nullptr);
              g_bounce.live.store(nullptr);
              g_fit.live.store(nullptr);
-+            g_bnBones.live.store(nullptr);
++            bnClearLiveBones();
          }
          g_hlOff.store(0);
 +        if (bnConsumeDiag()) util::log("bn6 diag: active ped is not Jason or Lucia");
@@ -141,21 +142,22 @@ index 73e38b1..f265c36 100644
      const uintptr_t ped = uintptr_t(pedObject());
 -    if (!ped) return;
 +    if (!ped) {
++        bnClearLiveBones();
 +        bnMeshTickSafe(0, who, now, 0.f, 0.f, 0, false);
 +        return;
 +    }
      if (ped != g_ped || who != g_pedWho) {
          // Jason and Lucia can share one ped: what was written for the one played before goes back to that one's own
          if (ped == g_ped && g_pedWho >= 0 && !g_written.empty()) {
-@@ -1718,6 +1739,7 @@ void tick(double now) {
+@@ -1718,6 +1741,7 @@ void tick(double now) {
          g_fights.clear();
          g_letGo.clear();
          g_sizeWritten = false;
-+        g_bnBones.live.store(nullptr);
++        bnClearLiveBones();
          g_ped = ped, g_pedWho = who;
          g_boundSkel = 0;
          g_bodyDirty = true;
-@@ -1757,7 +1779,11 @@ void tick(double now) {
+@@ -1757,7 +1781,11 @@ void tick(double now) {
      }
      const bool changed = g_bodyDirty || g_faceDirty || g_fitDirty || g_bounceDirty;
      g_bodyDirty = g_faceDirty = g_fitDirty = g_bounceDirty = false;
@@ -168,7 +170,7 @@ index 73e38b1..f265c36 100644
  #else
      (void)now;
  #endif
-@@ -1779,6 +1805,7 @@ void off() {
+@@ -1779,6 +1807,7 @@ void off() {
      g_face.live.store(nullptr);
      g_bounce.live.store(nullptr);
      g_fit.live.store(nullptr);
@@ -176,16 +178,15 @@ index 73e38b1..f265c36 100644
      g_hlOff.store(0);
      g_ped = 0;
      g_pedWho = -1;
-@@ -1796,8 +1823,13 @@ void shutdown(bool processExit) {
+@@ -1796,8 +1825,12 @@ void shutdown(bool processExit) {
      g_face.live.store(nullptr);
      g_bounce.live.store(nullptr);
      g_fit.live.store(nullptr);
-+    g_bnBones.live.store(nullptr);
++    bnClearLiveBones();
      g_hlOff.store(0);
      if (g_state > 0) detachAll(!processExit);
 +    if (!processExit) {
-+        bnMeshRestoreAll("unload");
-+        bn_close();
++        bnShutdownUnload();
 +    }
  #else
      (void)processExit;

@@ -7,13 +7,15 @@ Shared engineering handbook for **Antigravity (Gemini)**, **ChatGPT / Codex**, a
 ## 1. Target Environment & Architecture
 
 - **Game:** GTA VI Xbox Series build `1.0.2.1` (`game_scarlett_master.exe` PE timestamp `1794606036`)
-- **Runtime:** Windows PC via **LARP 1.3.0**, **ViceHook**, and **Kerosene `0.12.1-alpha+bn6`**
-- **Two cooperating Windows x64 `.asi` plugins:**
-  1. **`mods/BathroomNeeds.asi`** (C11, `source/*.c`): bladder/bowel simulation, save state (`BathroomNeeds.v2.state`), 53 bathroom fixtures + 128 custom spots, 378 food/drink items, bottom-left yellow/brown bars, native ViceHook `drawImage` big drunk-style screen splats (`mods/BathroomNeeds/fx/`), 84 Kokoro v1.0 voicelines & 14 realistic 44.1 kHz organic foley WAVs (`mods/BathroomNeeds/voices/`), GTA VI Stand scenario animations, reversible movement/stamina debuff, and 33-row Kerosene addon menu.
-  2. **`Shape/Kerosene.asi`** (C++17, clean `ACDevkit/Kerosene` @ `ed2c0613067c97b11d9ae04e0d80580c20121819` + `Shape/shape.patch` + `Shape/garment_deform.h` + `Shape/garment_runtime.h` + `source/visual_link.h`): receives live frames over local shared-memory IPC (`Local\BathroomVisual06_<pid>`) and applies:
-     - **2-pass Cheek-Hiding Envelope Bridge + low-slung pouch sculpting** directly on the worn pants `0x4042` quantized vertex buffer across all LODs (with optional Blender `.obj` export & live morph blending).
-     - **Localized 10-bone `gm_l01_*` garment pose + damped walking spring** inside Kerosene's pose hook (`0x04DA5740` / `0x04DA4DB0`).
-     - **Pants-only per-garment material darkening** via verified `0x4D36F0` `tiletint` (Routes 0/1/2 — layered, forced, and Modmee bare/borrow for `preset == 0` stock pants).
+- **Runtime:** Windows PC via **LARP 1.3.0**, **ViceHook**, and **normal stock `Kerosene.asi`** (optional `Shape/Kerosene.asi` `0.12.1-alpha+bn6` also supported)
+- **Primary Windows x64 `.asi` plugin:**
+  1. **`mods/BathroomNeeds.asi`** (C11 `source/*.c` + C++17 `source/garment_standalone.cpp`):
+     - Long-session bladder/bowel simulation (`120m` / `300m` defaults), save state (`BathroomNeeds.v2.state`), 53 bathroom fixtures + 128 custom spots, 378 food/drink items, bottom-left yellow/brown bars, 50%/80%/100% desperation tiers + active 100% `[H]` Hold-It timing minigame, native ViceHook `drawImage` big drunk-style screen splats (`mods/BathroomNeeds/fx/`), 14 realistic 44.1 kHz organic foley WAVs (`mods/BathroomNeeds/voices/`, zero AI voice lines), GTA VI Stand scenario animations, reversible movement/stamina debuff, and 34-row stock Kerosene ABI v1 addon menu.
+     - **Built-in standalone garment engine (`source/garment_standalone.cpp`):** works natively alongside **normal stock `Kerosene.asi`** (yields automatically if optional `Shape/Kerosene.asi` IPC is live):
+       - **2-pass Cheek-Hiding Envelope Bridge + low-slung pouch sculpting** directly on the worn pants `0x4042` quantized vertex buffer across all LODs (with Blender `.obj` export & live morph blending).
+       - **Localized 10-bone `gm_l01_*` garment pose + damped walking spring** on `0x04DA5740` / `0x04DA4DB0` (cleanly skips if stock Kerosene's `KEROSENE_POSE_HOOK` is already active).
+       - **Pants-only per-garment material darkening** via verified `0x4D36F0` `tiletint` (Routes 0/1/2) + native MetaPed Showcase Sweatpants equip.
+  2. **Optional `Shape/Kerosene.asi`** (C++17, clean `ACDevkit/Kerosene` @ `ed2c0613067c97b11d9ae04e0d80580c20121819` + `Shape/shape.patch` + `Shape/garment_deform.h` + `Shape/garment_runtime.h` + `source/visual_link.h`): optional companion if using Kerosene's Body Shape pose sliders alongside Bathroom Needs garment bones simultaneously.
 
 ---
 

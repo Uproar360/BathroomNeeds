@@ -535,12 +535,15 @@ inline bool build_mesh_words(const uint8_t orig_hdr[0x80], const std::vector<uin
     if (out_of_box && may_widen) {
         for (int l = 0; l < 3; ++l) {
             const double old_hi = double(base[l]) + double(step[l]) * kLaneMax[l];
+            if (need_lo[l] >= double(base[l]) && need_hi[l] <= old_hi) continue;
             const double lo = need_lo[l] < double(base[l]) ? need_lo[l] - 0.005 : double(base[l]);
             const double hi = need_hi[l] > old_hi ? need_hi[l] + 0.005 : old_hi;
             const float nb = float(lo);
             const float ns = float((hi - lo) / kLaneMax[l]);
-            std::memcpy(out_hdr + 0x60 + 4 * l, &nb, 4);
-            std::memcpy(out_hdr + 0x70 + 4 * l, &ns, 4);
+            if (std::isfinite(nb) && std::isfinite(ns) && ns > 0.f && std::fabs(nb) <= 5.f && ns <= 1e-3f) {
+                std::memcpy(out_hdr + 0x60 + 4 * l, &nb, 4);
+                std::memcpy(out_hdr + 0x70 + 4 * l, &ns, 4);
+            }
         }
         stats.box_widened = std::memcmp(out_hdr, orig_hdr, 0x80) != 0;
     }

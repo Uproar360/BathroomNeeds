@@ -1,13 +1,20 @@
 #include "tracking.h"
+#include "garment_standalone.h"
 #include <mmsystem.h>
 #include <errno.h>
 #include <wchar.h>
 
 static wchar_t voice_dir[2048], ini[2048], legacy[2048], state_path[2048], temp_path[2048];
+static uint64_t g_local_ped_a, g_local_ped_b;
+static bool g_local_used;
 
 static unsigned setting(const wchar_t *key,unsigned def,unsigned min,unsigned max) {
     unsigned v=GetPrivateProfileIntW(L"Needs",key,(int)def,ini);
     return (v>=min && v<=max) ? v : def;
+}
+
+static bool is_reserved_alt_key(unsigned k) {
+    return k==48 || k==56 || k==57 || k==219 || k==221;
 }
 
 bool load_files(Needs *s) {
@@ -26,55 +33,64 @@ bool load_files(Needs *s) {
     swprintf(legacy,2048,L"%lsBathroomNeeds.state",path);
     swprintf(state_path,2048,L"%lsBathroomNeeds.v2.state",path);
     swprintf(temp_path,2048,L"%lsBathroomNeeds.v2.state.tmp",path);
-    s->cfg.minutes[BLADDER]=setting(L"BladderMinutes",30,1,480);
-    s->cfg.minutes[BOWELS]=setting(L"BowelMinutes",75,1,480);
-    unsigned grace=setting(L"GraceSeconds",120,0,1800);
+    s->cfg.minutes[BLADDER]=setting(L"BladderMinutes",120,1,1440);
+    s->cfg.minutes[BOWELS]=setting(L"BowelMinutes",300,1,1440);
+    unsigned grace=setting(L"GraceSeconds",90,0,1800);
     s->cfg.grace_sec=(grace && grace<10) ? 10 : grace;
     s->cfg.always_show=setting(L"AlwaysShow",1,0,1)!=0;
     s->cfg.public_areas=setting(L"PublicAreas",1,0,1)!=0;
     s->cfg.camera=setting(L"CheckGameplayCamera",1,0,1)!=0;
     s->cfg.mark_key=setting(L"MarkKey",33,8,254);
     s->cfg.use_key=setting(L"UseKey",34,8,254);
-    if (s->cfg.mark_key==s->cfg.use_key) {
+    if (s->cfg.mark_key==s->cfg.use_key || is_reserved_alt_key(s->cfg.mark_key) || is_reserved_alt_key(s->cfg.use_key)) {
         s->cfg.mark_key=33;
         s->cfg.use_key=34;
-        logLine("Bathroom Needs | Duplicate hotkeys. Using Page Up and Page Down.");
+        logLine("Bathroom Needs | Duplicate or reserved Mark/Use hotkeys. Using Page Up and Page Down.");
     }
     s->cfg.accident_key=setting(L"AccidentKey",35,8,254);
-    if (s->cfg.accident_key==s->cfg.mark_key || s->cfg.accident_key==s->cfg.use_key) {
+    if (s->cfg.accident_key==s->cfg.mark_key || s->cfg.accident_key==s->cfg.use_key ||
+        is_reserved_alt_key(s->cfg.accident_key)) {
         s->cfg.accident_key=35;
-        s->cfg.mark_key=33;
-        s->cfg.use_key=34;
     }
     s->cfg.wet_accident_key=setting(L"WetAccidentKey",46,8,254);
     if (s->cfg.wet_accident_key==s->cfg.accident_key || s->cfg.wet_accident_key==s->cfg.use_key ||
-        s->cfg.wet_accident_key==s->cfg.mark_key) {
+        s->cfg.wet_accident_key==s->cfg.mark_key || is_reserved_alt_key(s->cfg.wet_accident_key)) {
         s->cfg.wet_accident_key=0;
         logLine("Bathroom Needs | Wet accident hotkey conflicts with another action and was disabled.");
     }
-    s->cfg.voices=setting(L"VoiceLines",1,0,1)!=0;
+    s->cfg.hold_key=setting(L"HoldKey",72,8,254);
+    if (s->cfg.hold_key==s->cfg.mark_key || s->cfg.hold_key==s->cfg.use_key ||
+        s->cfg.hold_key==s->cfg.accident_key || s->cfg.hold_key==s->cfg.wet_accident_key) {
+        s->cfg.hold_key=72;
+        logLine("Bathroom Needs | Hold-it minigame hotkey conflicted; reset to H (VK 72).");
+    }
     s->cfg.subtitles=setting(L"ReactionSubtitles",1,0,1)!=0;
     s->cfg.gestures=setting(L"ReactionAnimations",1,0,1)!=0;
     s->cfg.foley=setting(L"AccidentSounds",1,0,1)!=0;
     s->cfg.immersive=setting(L"HideDuringAccident",1,0,1)!=0;
     s->cfg.hide_meters=setting(L"RoleplayMode",0,0,1)!=0;
-    s->cfg.preview_key=setting(L"PreviewKey",36,8,254);
+    s->cfg.minigame=setting(L"DesperationMinigame",1,0,1)!=0;
+    /* Default PreviewKey changed from 36 (VK_HOME) to 54 (Alt+6) so normal stock Kerosene's
+       Spooner Mode (VK_HOME) is never triggered accidentally. */
+    s->cfg.preview_key=setting(L"PreviewKey",54,8,254);
     if (s->cfg.preview_key==s->cfg.accident_key || s->cfg.preview_key==s->cfg.wet_accident_key ||
-        s->cfg.preview_key==s->cfg.use_key || s->cfg.preview_key==s->cfg.mark_key) {
+        s->cfg.preview_key==s->cfg.use_key || s->cfg.preview_key==s->cfg.mark_key ||
+        is_reserved_alt_key(s->cfg.preview_key)) {
         s->cfg.preview_key=0;
         logLine("Bathroom Needs | Preview hotkey conflicts with another action and was disabled.");
     }
     s->cfg.preview_toggle_key=setting(L"PreviewToggleKey",55,8,254);
     if (s->cfg.preview_toggle_key==s->cfg.accident_key || s->cfg.preview_toggle_key==s->cfg.wet_accident_key ||
         s->cfg.preview_toggle_key==s->cfg.use_key || s->cfg.preview_toggle_key==s->cfg.mark_key ||
-        s->cfg.preview_toggle_key==s->cfg.preview_key) {
+        s->cfg.preview_toggle_key==s->cfg.preview_key || is_reserved_alt_key(s->cfg.preview_toggle_key)) {
         s->cfg.preview_toggle_key=0;
         logLine("Bathroom Needs | Preview toggle hotkey conflicts with another action and was disabled.");
     }
     s->cfg.clean_key=setting(L"CleanKey",8,8,254);
     if (s->cfg.clean_key==s->cfg.accident_key || s->cfg.clean_key==s->cfg.wet_accident_key ||
         s->cfg.clean_key==s->cfg.use_key || s->cfg.clean_key==s->cfg.mark_key ||
-        s->cfg.clean_key==s->cfg.preview_key || s->cfg.clean_key==s->cfg.preview_toggle_key) {
+        s->cfg.clean_key==s->cfg.preview_key || s->cfg.clean_key==s->cfg.preview_toggle_key ||
+        is_reserved_alt_key(s->cfg.clean_key)) {
         s->cfg.clean_key=0;
         logLine("Bathroom Needs | Instant clean hotkey conflicts with another action and was disabled.");
     }
@@ -111,15 +127,6 @@ bool save_files(const Needs *s) {
     return false;
 }
 
-bool voice_play(int who,const char *file,int variant) {
-    if (!voice_dir[0] || who<0 || who>=PLAYERS || variant<1 || variant>3) return false;
-    wchar_t clip[32], path[2200];
-    if (!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,file,-1,clip,32)) return false;
-    int length=swprintf(path,2200,L"%ls\\%lc\\%ls%d.wav",voice_dir,who==JASON?L'a':L'b',clip,variant);
-    if (length<1 || length>=2200) return false;
-    /* Never interrupt audio belonging to another PlaySound client. */
-    return PlaySoundW(path,NULL,SND_ASYNC|SND_FILENAME|SND_NODEFAULT|SND_NOSTOP)!=0;
-}
 bool play_foley(unsigned variant) {
     if (!voice_dir[0] || variant<1 || variant>2) return false;
     wchar_t path[2200];
@@ -136,20 +143,40 @@ bool play_foley_named(const char *prefix, unsigned variant) {
     if (GetFileAttributesW(path)==INVALID_FILE_ATTRIBUTES) return play_foley(variant);
     return PlaySoundW(path,NULL,SND_ASYNC|SND_FILENAME|SND_NODEFAULT|SND_NOSTOP)!=0;
 }
-int visual_write(const BNFrame *frame, BNTelemetry *tel) {
-    BNChannel *c=bn_lock();
-    if (!c) return -1;
-    uint64_t now=GetTickCount64();
-    c->stamp=now;
-    c->frame=*frame;
-    int live=(c->kero && now-c->kero<1500) ? 1 : 0;
-    if (tel) {
-        if (live) *tel=c->tel;
-        else memset(tel,0,sizeof *tel);
-    }
-    bn_unlock();
-    return live;
+
+void visual_set_ped(uint64_t a, uint64_t b) {
+    g_local_ped_a=a;
+    g_local_ped_b=b;
 }
+
+int visual_write(const BNFrame *frame, BNTelemetry *tel) {
+    uint64_t now=GetTickCount64();
+    int ipc_live=0;
+    BNChannel *c=bn_lock();
+    if (c) {
+        c->stamp=now;
+        c->frame=*frame;
+        ipc_live=(c->kero && now-c->kero<1500) ? 1 : 0;
+        if (ipc_live && tel) *tel=c->tel;
+        bn_unlock();
+    }
+    if (ipc_live) {
+        if (g_local_used) {
+            bn_local_garment_clear(now);
+            g_local_used=false;
+        }
+        return 1;
+    }
+    /* Stock Kerosene.asi (or standalone without Kerosene): run built-in 1.0.2.1 garment runtime! */
+    int local_ok=bn_local_garment_step(g_local_ped_a,g_local_ped_b,frame,now,tel);
+    if (local_ok>0) {
+        g_local_used=true;
+        return 2;
+    }
+    if (tel) memset(tel,0,sizeof *tel);
+    return c ? 0 : -1;
+}
+
 void needs_script(void) {
     bool supported=plugin_start();
     for (;;) {
@@ -157,15 +184,25 @@ void needs_script(void) {
         scriptWait(supported ? 0 : 1000);
     }
 }
+
 BOOL WINAPI DllMain(HINSTANCE module,DWORD reason,LPVOID reserved) {
-    (void)reserved;
     if (reason==DLL_PROCESS_ATTACH) {
         scriptRegister(module,needs_script);
         keyboardHandlerRegister(needs_keyboard);
     } else if (reason==DLL_PROCESS_DETACH) {
-        bn_close();
         keyboardHandlerUnregister(needs_keyboard);
         scriptUnregister(module);
+        bn_local_garment_shutdown(reserved!=NULL ? 1 : 0);
+        if (!reserved && bn_channel && bn_mutex) {
+            DWORD rc=WaitForSingleObject(bn_mutex,0);
+            if (rc==WAIT_OBJECT_0 || rc==WAIT_ABANDONED) {
+                bn_channel->stamp=0;
+                memset(&bn_channel->frame,0,sizeof bn_channel->frame);
+                bn_channel->frame.who=-1;
+                ReleaseMutex(bn_mutex);
+            }
+        }
+        bn_close();
     }
     return TRUE;
 }

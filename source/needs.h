@@ -17,10 +17,11 @@ typedef enum {
     EQUIP_HERO_PANTS, EXPORT_PANTS_OBJ, RELOAD_MORPH,
     TOGGLE_MESH, TOGGLE_BONES, TOGGLE_SPRING, TOGGLE_WIDEN_BOX,
     TOGGLE_PANTS_TINT, TOGGLE_LOWER_DIRT, DIAG_DUMP,
-    CYCLE_HUD_POS, TOGGLE_SCREEN_SPLAT, TOGGLE_DEBUFF
+    CYCLE_HUD_POS, TOGGLE_SCREEN_SPLAT, TOGGLE_DEBUFF,
+    TOGGLE_MINIGAME, HOLD_TAP
 } Action;
 typedef enum {
-    QUIET=-1, B70, G70, B90, G90, B100, G100,
+    QUIET=-1, B50, G50, B80, G80, B100, G100,
     GOT_LEAK, GOT_WET, GOT_DRENCH, GOT_SOILED, GOT_OVERLOAD, GOT_BOTH,
     RELIEF, CLEANED, LINE_COUNT
 } Cue;
@@ -43,7 +44,7 @@ typedef struct {
 typedef struct {
     unsigned minutes[NEED_COUNT], grace_sec;
     bool always_show, public_areas, camera;
-    unsigned mark_key, use_key, accident_key, wet_accident_key;
+    unsigned mark_key, use_key, accident_key, wet_accident_key, hold_key;
     bool watch_items, watch_stats, watch_fixtures, debug;
     int deform_strength;      /* 0..200 percent (default 115) */
     unsigned mess_pref;       /* 0 auto, 1 heavy, 2 bulky, 3 loose */
@@ -56,9 +57,10 @@ typedef struct {
     bool lower_dirt_zone;     /* Experimental: native PERSCHAR lowerzone dirt (OFF by default) */
     unsigned hud_pos;         /* 0 = below Health/Stamina, 1 = right of Health/Stamina, 2 = above radar */
     bool screen_splat;        /* Bar overfill + falling globs + screen splat debuff */
-    bool accident_debuff;     /* Gentle reversible movement/stamina debuff while wet or messy */
+    bool accident_debuff;     /* Gentle reversible movement/stamina debuff while desperate, wet, or messy */
+    bool minigame;            /* Active 100% Hold-It timing minigame (default ON) */
     bool foley, immersive, hide_meters;
-    bool voices, subtitles, gestures;
+    bool subtitles, gestures;
     unsigned preview_key, preview_toggle_key, clean_key;
 } Config;
 typedef struct {
@@ -82,14 +84,34 @@ typedef struct {
     uint32_t ms, duration;
 } Visit;
 typedef struct {
+    bool active;
+    unsigned need_mask;       /* WET (bit 0) = bladder at 100%, SOILED (bit 1) = bowels at 100% */
+    float control;            /* 0.0 .. 100.0 remaining hold stability */
+    float max_control;        /* starts 100.0, decays over time so you still must reach a bathroom */
+    float cursor;             /* 0.0 .. 1.0 sweeping marker position */
+    float cursor_dir;         /* +1.0 or -1.0 */
+    float cursor_speed;       /* sweeps per second */
+    float zone_pos;           /* 0.16 .. 0.84 center of green hold zone */
+    float zone_width;         /* width of green hold zone (tightens each wave) */
+    unsigned hits;            /* successful holds in current crisis */
+    unsigned misses;          /* missed/panic taps in current crisis */
+    int last_result;          /* 0 none, +1 held, -1 slipped */
+    uint32_t result_ms;       /* remaining flash time for HELD! / SLIPPED! */
+    uint32_t jolt_ms;         /* countdown to next cramp camera jolt */
+    uint32_t rng;             /* deterministic PRNG for shifting target zone */
+    uint64_t last_wall_ms;    /* frame-rate cursor update timestamp */
+} HoldGame;
+typedef struct {
     Config cfg;
     Save save;
     Sample prev;
     Nearby nearest;
     Visit visit;
-    int confirm;
-    uint32_t confirm_ms, reveal_ms, dirty_ms;
-    bool paused, dirty, flush, preview_requested;
+    HoldGame hold;
+    int confirm, last_who;
+    uint32_t confirm_ms, reveal_ms, dirty_ms, spasm_ms;
+    bool paused, dirty, flush, preview_requested, menu_open;
+    float jolt_amp;           /* one-shot desperation/minigame camera jolt amplitude (>0 triggers JOLT_SHAKE) */
     MessKind mess_kind[PLAYERS];
     WetKind wet_kind[PLAYERS];
     unsigned mess_stage[PLAYERS];     /* 1 = standard, 2 = double mess, 3 = overloaded */
@@ -119,6 +141,7 @@ typedef struct {
 
 void needs_init(Needs *s);
 void needs_step(Needs *s, Sample p, Action button);
+void needs_hold_frame(Needs *s, uint64_t wall_ms, bool menu_open);
 bool valid_pos(Vec v);
 bool read_state(FILE *f, Save *out);
 bool write_state(FILE *f, const Save *data);

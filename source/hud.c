@@ -4,8 +4,9 @@
 
 /* ============================================================================
    GTA-Style Bottom-Left Yellow (Bladder) & Brown (Bowels) Bars +
+   50% / 80% / 100% Desperation Pulse & Active 100% "HOLD IT!" Timing Minigame +
    Overflow-Falling-Out-Of-Bar + ONE BIG Drunk/High-Style Screen Splat Overlay
-   (Native ViceHook drawImage RGBA PNGs + drawRect overflow drops — zero ReShade!)
+   (Pure native ViceHook drawImage RGBA PNGs + drawRect/drawText — zero ReShade!)
    ============================================================================ */
 
 /* HUD palette */
@@ -14,6 +15,8 @@
 #define WHITE          0xF8F9FFFFu
 #define MUTED          0xB8C5D4FFu
 #define READY_GREEN    0x6BE6A8FFu
+#define ALERT_RED      0xFF5A5AFFu
+#define ALERT_AMBER    0xFFB84DFFu
 
 /* Yellow Bladder palette */
 #define YEL_TRACK      0x27210CE8u
@@ -141,7 +144,6 @@ static void activate_big_splat(int which, bool animate_launch, float bx, float b
     if (animate_launch) fx.burst_bar[which] = 1.75f;
 }
 
-/* Fallback if PNGs were not copied into mods\BathroomNeeds\fx\: one big soft drunk-style wash + center splash. */
 static void draw_fallback_big_splat(bool is_mess, float opacity, float scale, float ox, float oy) {
     uint32_t wash = is_mess ? 0x5A301238u : 0xE8C42834u;
     uint32_t mid  = is_mess ? 0x5E331368u : 0xE6C22858u;
@@ -166,7 +168,6 @@ static void draw_big_splat_layer(int which, float target_opacity, float dt) {
     L->age += dt;
     bool is_mess = (which == BOWELS);
 
-    /* Phase 1: One big glob launches out of the overflowing bar and arcs to the middle of the screen! */
     if (L->flight > 0.001f && L->age < L->flight) {
         float t = L->age / L->flight;
         float omt = 1.0f - t;
@@ -182,21 +183,18 @@ static void draw_big_splat_layer(int which, float target_opacity, float dt) {
         return;
     }
 
-    /* Phase 2: SMACK!! One huge semi-translucent drunk/high-style splat + gentle swaying haze over the screen! */
     float after = L->age - L->flight;
-    /* Juicy 180ms elastic impact expansion right when the glob smacks the lens */
     float impact = after < 0.18f
         ? (0.42f + 0.63f * sinf((after / 0.18f) * 1.570796f))
         : (after < 0.32f ? (1.05f - 0.05f * ((after - 0.18f) / 0.14f)) : 1.0f);
 
-    /* Gentle GTA drunk / high breathing & lens sway! */
     float phase = is_mess ? 1.7f : 0.0f;
     float sway_x = 0.016f * sinf(after * 1.15f + phase);
     float sway_y = 0.011f * cosf(after * 0.85f + phase);
     float breathe = 0.90f + 0.10f * sinf(after * 1.65f + phase);
     float slow_drip = fminf(0.032f, after * (is_mess ? 0.0018f : 0.0032f));
 
-    float scale = 1.05f * impact; /* slight overscan so drunk-sway edges never expose gaps */
+    float scale = 1.05f * impact;
     float w = scale;
     float h = scale;
     float x = 0.5f - w * 0.5f + sway_x;
@@ -241,10 +239,16 @@ static void step_and_draw_splats(const Needs *s, unsigned visible_stains,
     } else if (s->splat_seq != fx.last_seq) {
         fx.last_seq = s->splat_seq;
         fx.last_mask = visible_stains;
-        if (visible_stains & WET) activate_big_splat(BLADDER, (s->splat_mask & WET) != 0, bx, by, bw);
-        else fx.layer[BLADDER].active = false;
-        if (visible_stains & SOILED) activate_big_splat(BOWELS, (s->splat_mask & SOILED) != 0, bx, by, bw);
-        else fx.layer[BOWELS].active = false;
+        bool launch_wet = (s->splat_mask & WET) != 0;
+        bool launch_mess = (s->splat_mask & SOILED) != 0;
+        if (visible_stains & WET) {
+            if (launch_wet || !fx.layer[BLADDER].active)
+                activate_big_splat(BLADDER, launch_wet, bx, by, bw);
+        } else fx.layer[BLADDER].active = false;
+        if (visible_stains & SOILED) {
+            if (launch_mess || !fx.layer[BOWELS].active)
+                activate_big_splat(BOWELS, launch_mess, bx, by, bw);
+        } else fx.layer[BOWELS].active = false;
     } else if (visible_stains != fx.last_mask) {
         fx.last_mask = visible_stains;
         if ((visible_stains & WET) && !fx.layer[BLADDER].active) activate_big_splat(BLADDER, false, bx, by, bw);
@@ -253,21 +257,19 @@ static void step_and_draw_splats(const Needs *s, unsigned visible_stains,
         if (!(visible_stains & SOILED)) fx.layer[BOWELS].active = false;
     }
 
-    /* Compute severity-scaled opacities for yellow (wet) and brown (mess) drunk-style overlays */
-    WetKind wk  = (visible_stains & WET)    ? (s->preview_hold ? s->preview_wet  : s->wet_kind[who])  : WET_NONE;
-    MessKind mk = (visible_stains & SOILED) ? (s->preview_hold ? s->preview_mess : s->mess_kind[who]) : MESS_NONE;
-    unsigned stg = s->preview_hold ? s->preview_stage : s->mess_stage[who];
+    /* Per-bit resolution so mixing real stains + Alt+7 preview never corrupts either layer */
+    WetKind wk   = (s->preview_hold & WET)    ? s->preview_wet   : ((p->stains & WET)    ? s->wet_kind[who]   : WET_NONE);
+    MessKind mk  = (s->preview_hold & SOILED) ? s->preview_mess  : ((p->stains & SOILED) ? s->mess_kind[who]  : MESS_NONE);
+    unsigned stg = (s->preview_hold & SOILED) ? s->preview_stage : ((p->stains & SOILED) ? s->mess_stage[who] : 1u);
     if ((visible_stains & WET) && wk == WET_NONE) wk = WET_FULL;
     if ((visible_stains & SOILED) && mk == MESS_NONE) mk = MESS_BULKY;
 
     float wet_op  = wk == WET_DRENCH ? 0.90f : wk == WET_FULL ? 0.68f : 0.44f;
     float mess_op = stg >= 3u ? 0.92f : stg == 2u ? 0.82f : (mk == MESS_BULKY ? 0.74f : 0.66f);
 
-    /* Draw big drunk/high screen splat(s) behind the crisp HUD bars */
     draw_big_splat_layer(BLADDER, wet_op, dt);
     draw_big_splat_layer(BOWELS, mess_op, dt);
 
-    /* Keep overflowing droplets visibly spilling right out of full/bursting bars */
     for (int i = 0; i < NEED_COUNT; ++i) {
         if (fx.burst_bar[i] > 0.0f) {
             fx.burst_bar[i] -= dt;
@@ -300,13 +302,109 @@ static void step_and_draw_splats(const Needs *s, unsigned visible_stains,
     }
 }
 
+static void key_name_short(unsigned vk, char *out, size_t cap) {
+    if (vk >= 'A' && vk <= 'Z') snprintf(out, cap, "%c", (char)vk);
+    else if (vk >= '0' && vk <= '9') snprintf(out, cap, "%c", (char)vk);
+    else if (vk == 32) snprintf(out, cap, "SPACE");
+    else snprintf(out, cap, "KEY");
+}
+
+/* Pulsing screen-edge distraction border at 80%+ desperation (stronger at 100%) */
+static void draw_desperation_edges(const Needs *s, double bld, double bwl, uint64_t wall_ms) {
+    double peak = fmax(bld, bwl);
+    if (peak < 80.0) return;
+    bool is_mess = bwl > bld;
+    float freq = peak >= 100.0 ? 0.011f : 0.006f;
+    float pulse = 0.5f + 0.5f * sinf((float)(wall_ms % 10000u) * freq);
+    float strength = peak >= 100.0
+        ? (0.35f + 0.45f * pulse + (s->hold.active ? (1.0f - s->hold.control * 0.01f) * 0.35f : 0.0f))
+        : (0.14f + 0.16f * pulse);
+    if (strength > 0.85f) strength = 0.85f;
+    unsigned alpha = (unsigned)(strength * 145.0f);
+    if (alpha < 12u) return;
+    if (alpha > 150u) alpha = 150u;
+    uint32_t rgb = is_mess ? 0x8C4A1800u : 0xE6BC1E00u;
+    uint32_t edge = rgb | alpha;
+    float th = peak >= 100.0 ? 0.012f : 0.006f;
+    safe_rect(0.0f, 0.0f, 1.0f, th, edge);
+    safe_rect(0.0f, 1.0f - th, 1.0f, th, edge);
+    safe_rect(0.0f, th, th * 0.7f, 1.0f - 2.0f * th, edge);
+    safe_rect(1.0f - th * 0.7f, th, th * 0.7f, 1.0f - 2.0f * th, edge);
+}
+
+/* Crisp distracting "HOLD IT!" timing minigame overlay at 100% desperation */
+static void draw_hold_minigame(const Needs *s, uint64_t wall_ms) {
+    const HoldGame *h = &s->hold;
+    if (!h->active) return;
+
+    float pulse = 0.5f + 0.5f * sinf((float)(wall_ms % 10000u) * 0.014f);
+    const float w = 0.28f;
+    const float x = 0.5f - w * 0.5f;
+    const float y = 0.742f;
+    const float card_h = 0.076f;
+
+    /* Card backing & pulsing border */
+    uint32_t border = h->last_result > 0 ? READY_GREEN :
+                      h->last_result < 0 ? ALERT_RED :
+                      (h->control < 35.0f ? ALERT_RED : ((h->need_mask & SOILED) ? BRN_HIGH : YEL_HIGH));
+    if (pulse < 0.45f && h->last_result == 0) border = (border & 0xFFFFFF00u) | 0x9Au;
+
+    safe_rect(x - 0.003f, y - 0.003f, w + 0.006f, card_h + 0.006f, border);
+    safe_rect(x, y, w, card_h, 0x0A0E16E8u);
+
+    /* Header row */
+    char keybuf[12], hdr[48];
+    key_name_short(s->cfg.hold_key, keybuf, sizeof keybuf);
+    snprintf(hdr, sizeof hdr, "HOLD IT!  [%s]", keybuf);
+    drawText(hdr, x + 0.008f, y + 0.004f, 0.0155f, WHITE, 0);
+
+    const char *tag = h->last_result > 0 ? "HELD!" :
+                      h->last_result < 0 ? "SLIPPED!" :
+                      h->need_mask == (WET | SOILED) ? "BOTH 100%!" :
+                      (h->need_mask & SOILED) ? "BOWELS 100%" : "BLADDER 100%";
+    uint32_t tag_col = h->last_result > 0 ? READY_GREEN :
+                       h->last_result < 0 ? ALERT_RED :
+                       ((h->need_mask & SOILED) ? BRN_HIGH : YEL_HIGH);
+    drawText(tag, x + w - 0.008f, y + 0.004f, 0.0150f, tag_col, 2);
+
+    /* Timing track with green HOLD ZONE & sweeping white cursor */
+    const float tx = x + 0.010f;
+    const float tw = w - 0.020f;
+    const float ty = y + 0.029f;
+    const float th = 0.017f;
+    safe_rect(tx, ty, tw, th, 0x1B2230F0u);
+
+    float z0 = h->zone_pos - h->zone_width * 0.5f;
+    if (z0 < 0.0f) z0 = 0.0f;
+    float zw = h->zone_width;
+    if (z0 + zw > 1.0f) zw = 1.0f - z0;
+    safe_rect(tx + tw * z0, ty, tw * zw, th, 0x35C97AE6u);
+
+    float cx = tx + tw * h->cursor - 0.003f;
+    safe_rect(cx, ty - 0.003f, 0.006f, th + 0.006f, WHITE);
+
+    /* Control Stability bar */
+    const float sy = y + 0.055f;
+    const float sh = 0.011f;
+    safe_rect(tx, sy, tw, sh, 0x161B24F0u);
+    float ctrl = h->control < 0.0f ? 0.0f : (h->control > 100.0f ? 100.0f : h->control);
+    uint32_t ccol = ctrl > 55.0f ? READY_GREEN : ctrl > 28.0f ? ALERT_AMBER : ALERT_RED;
+    if (ctrl > 0.0f) safe_rect(tx, sy, tw * (ctrl * 0.01f), sh, ccol);
+    /* Decaying max-control fatigue marker */
+    float mcap = h->max_control * 0.01f;
+    if (mcap > 0.05f && mcap < 0.99f) {
+        safe_rect(tx + tw * mcap - 0.0012f, sy - 0.002f, 0.0024f, sh + 0.004f, 0xFFFFFFA0u);
+    }
+}
+
 static const char *stain_label(const Needs *s, int who, unsigned mask, char *buf, size_t cap) {
-    MessKind mk = (mask & SOILED) ? (s->preview_hold ? s->preview_mess : s->mess_kind[who]) : MESS_NONE;
-    WetKind wk  = (mask & WET)    ? (s->preview_hold ? s->preview_wet  : s->wet_kind[who])  : WET_NONE;
+    const Profile *p = &s->save.player[who];
+    MessKind mk = (s->preview_hold & SOILED) ? s->preview_mess : ((p->stains & SOILED) ? s->mess_kind[who] : MESS_NONE);
+    WetKind wk  = (s->preview_hold & WET)    ? s->preview_wet  : ((p->stains & WET)    ? s->wet_kind[who]  : WET_NONE);
     if ((mask & SOILED) && mk == MESS_NONE) mk = MESS_BULKY;
     if ((mask & WET) && wk == WET_NONE) wk = WET_FULL;
 
-    if (s->preview_hold) {
+    if (s->preview_hold && !p->stains) {
         if (mask == (WET | SOILED)) snprintf(buf, cap, "Prev: Both");
         else if (mask & SOILED) snprintf(buf, cap, s->preview_stage >= 3u ? "Prev: Overloaded" : "Prev: %s", mess_type_name(mk));
         else snprintf(buf, cap, "Prev: %s", wet_type_name(wk));
@@ -318,26 +416,38 @@ static const char *stain_label(const Needs *s, int who, unsigned mask, char *buf
         return buf;
     }
     if (mask & SOILED) {
-        if (s->mess_stage[who] >= 3u) return "Overloaded";
-        if (s->mess_stage[who] == 2u) return "Double mess";
+        unsigned stg = (s->preview_hold & SOILED) ? s->preview_stage : s->mess_stage[who];
+        if (stg >= 3u) return "Overloaded";
+        if (stg == 2u) return "Double mess";
         return mess_type_name(mk);
     }
     if (mask & WET) return wet_type_name(wk);
     return NULL;
 }
 
-static int debuff_penalty_pct(const Needs *s, int who, unsigned mask) {
-    if (!mask || !s->cfg.accident_debuff || s->preview_hold) return 0;
+static int debuff_penalty_pct(const Needs *s, int who, unsigned real_stains) {
+    if (!s->cfg.accident_debuff) return 0;
+    const Profile *pr = &s->save.player[who];
+    double bld = pr->level[BLADDER];
+    double bwl = pr->level[BOWELS];
+    double peak = fmax(bld, bwl);
     int pct = 0;
-    if (mask & WET) {
+    if (peak >= 100.0) {
+        pct += (bwl >= 100.0 ? 17 : 14);
+        if (bld >= 100.0 && bwl >= 100.0) pct += 3;
+    } else if (peak >= 80.0) {
+        pct += (bwl >= 80.0 ? 10 : 7);
+        if (bld >= 80.0 && bwl >= 80.0) pct += 2;
+    }
+    if (real_stains & WET) {
         WetKind wk = s->wet_kind[who];
         pct += wk == WET_DRENCH ? 12 : wk == WET_FULL ? 8 : 5;
     }
-    if (mask & SOILED) {
+    if (real_stains & SOILED) {
         unsigned stg = s->mess_stage[who];
         pct += stg >= 3u ? 22 : stg == 2u ? 17 : 12;
     }
-    return pct > 24 ? 24 : pct;
+    return pct > 26 ? 26 : pct;
 }
 
 void render(const Needs *s, uint64_t wall_ms, bool menu_open) {
@@ -351,33 +461,45 @@ void render(const Needs *s, uint64_t wall_ms, bool menu_open) {
     float bx, by, bw;
     bar_geometry(s, &bx, &by, &bw);
 
-    if (!menu_open && (visible_stains || peak >= 97.0 || fx.burst_bar[0] > 0.0f || fx.burst_bar[1] > 0.0f)) {
+    if (!s->cfg.screen_splat) {
+        clear_splats();
+        fx.last_mask = 0;
+    } else if (!menu_open && (visible_stains || peak >= 97.0 || fx.burst_bar[0] > 0.0f || fx.burst_bar[1] > 0.0f)) {
         step_and_draw_splats(s, visible_stains, bx, by, bw, wall_ms);
     } else if (!visible_stains && fx.last_mask != 0) {
         clear_splats();
         fx.last_mask = 0;
     }
 
+    if (!menu_open && !s->visit.active) {
+        if (!visible_stains && peak >= 80.0)
+            draw_desperation_edges(s, p->level[BLADDER], p->level[BOWELS], wall_ms);
+        if (s->hold.active)
+            draw_hold_minigame(s, wall_ms);
+    }
+
     if (!s->cfg.always_show && !s->reveal_ms && !s->visit.active &&
-        !visible_stains && peak < 70 && !usable) return;
+        !visible_stains && peak < 50 && !usable && !s->hold.active) return;
 
     char buf[80], stbuf[48], pctbuf[12];
     const char *status = stain_label(s, who, visible_stains, stbuf, sizeof stbuf);
     if (!status) {
-        status = peak >= 100 ? "Overflowing!" :
-                 peak >= 90 ? "Gotta go!" : peak >= 70 ? "Need a stop" : "All good";
+        status = s->hold.active ? "HOLD IT!" :
+                 peak >= 100 ? "Overflowing!" :
+                 peak >= 80 ? "Desperate!" : peak >= 50 ? "Getting full" : "All good";
     }
-    if (peak >= 100 && s->cfg.grace_sec && !s->visit.active && !visible_stains) {
+    if (peak >= 100 && s->cfg.grace_sec && !s->cfg.minigame && !s->visit.active && !visible_stains) {
         unsigned elapsed = p->full_ms[0] > p->full_ms[1] ? p->full_ms[0] : p->full_ms[1];
         unsigned sec = elapsed / 1000;
         snprintf(buf, sizeof buf, "Hold on %us", sec < s->cfg.grace_sec ? s->cfg.grace_sec - sec : 0);
         status = buf;
     }
 
-    float pulse = 0.5f + 0.5f * sinf((float)(wall_ms % 10000u) * 0.010f);
+    float pulse = 0.5f + 0.5f * sinf((float)(wall_ms % 10000u) * (peak >= 80 ? 0.012f : 0.007f));
     uint32_t st_col = (visible_stains & SOILED) ? BRN_HIGH :
                       (visible_stains & WET)    ? YEL_HIGH :
-                      peak >= 90                ? YEL_HIGH : WHITE;
+                      peak >= 100               ? ALERT_RED :
+                      peak >= 80                ? YEL_HIGH : WHITE;
 
     /* Sleek Health/Stamina-style bar backing docked bottom-left */
     const float bar_h = 0.0085f;
@@ -385,7 +507,7 @@ void render(const Needs *s, uint64_t wall_ms, bool menu_open) {
     const float y_bld = by + 0.0155f;
     const float y_bwl = by + 0.0270f;
     safe_rect(bx - 0.004f, by - 0.004f, bw + 0.036f, 0.044f, BAR_BG);
-    safe_rect(bx - 0.004f, by - 0.004f, bw + 0.036f, 0.0014f, BAR_BORDER);
+    safe_rect(bx - 0.004f, by - 0.004f, bw + 0.036f, 0.0014f, peak >= 80 ? st_col : BAR_BORDER);
 
     drawText(player_name(who), bx, y_hdr, 0.0135f, WHITE, 0);
     drawText(status, bx + bw + 0.028f, y_hdr, 0.0135f, st_col, 2);
@@ -396,8 +518,9 @@ void render(const Needs *s, uint64_t wall_ms, bool menu_open) {
     safe_rect(bx, y_bld, bw, bar_h, YEL_TRACK);
     if (bld_frac > 0.0f) {
         bool over = p->level[BLADDER] >= 98.0 || fx.burst_bar[BLADDER] > 0.0f;
-        float bulge = over ? (0.004f + 0.003f * pulse) : 0.0f;
-        uint32_t col = over ? YEL_HIGH : (p->level[BLADDER] >= 70.0 ? YEL_HIGH : YEL_FILL);
+        bool hot = p->level[BLADDER] >= 80.0;
+        float bulge = over ? (0.004f + 0.003f * pulse) : (hot ? 0.0018f * pulse : 0.0f);
+        uint32_t col = (over || p->level[BLADDER] >= 50.0) ? YEL_HIGH : YEL_FILL;
         safe_rect(bx, y_bld, bw * bld_frac + bulge, bar_h + (over ? 0.0016f : 0.0f), col);
         safe_rect(bx, y_bld, bw * bld_frac + bulge, 0.0020f, YEL_SHINE);
     }
@@ -410,8 +533,9 @@ void render(const Needs *s, uint64_t wall_ms, bool menu_open) {
     safe_rect(bx, y_bwl, bw, bar_h, BRN_TRACK);
     if (bwl_frac > 0.0f) {
         bool over = p->level[BOWELS] >= 98.0 || fx.burst_bar[BOWELS] > 0.0f;
-        float bulge = over ? (0.004f + 0.003f * pulse) : 0.0f;
-        uint32_t col = over ? BRN_HIGH : (p->level[BOWELS] >= 70.0 ? BRN_HIGH : BRN_FILL);
+        bool hot = p->level[BOWELS] >= 80.0;
+        float bulge = over ? (0.004f + 0.003f * pulse) : (hot ? 0.0018f * pulse : 0.0f);
+        uint32_t col = (over || p->level[BOWELS] >= 50.0) ? BRN_HIGH : BRN_FILL;
         safe_rect(bx, y_bwl, bw * bwl_frac + bulge, bar_h + (over ? 0.0016f : 0.0f), col);
         safe_rect(bx, y_bwl, bw * bwl_frac + bulge, 0.0020f, BRN_SHINE);
     }
@@ -435,8 +559,8 @@ void render(const Needs *s, uint64_t wall_ms, bool menu_open) {
         return;
     }
 
-    int debuff_pct = debuff_penalty_pct(s, who, visible_stains);
-    bool show_side = usable || debuff_pct > 0 || (n->id >= 0 && (peak >= 70 || visible_stains || n->inside || s->confirm >= 0));
+    int debuff_pct = debuff_penalty_pct(s, who, p->stains);
+    bool show_side = usable || debuff_pct > 0 || (n->id >= 0 && (peak >= 50 || visible_stains || n->inside || s->confirm >= 0));
     if (!show_side) return;
 
     safe_rect(sx, by - 0.004f, 0.155f, 0.044f, BAR_BG);

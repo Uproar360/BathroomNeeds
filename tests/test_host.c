@@ -17,19 +17,25 @@ static unsigned cam_shakes;
 static bool alive=true, onfoot=true, present=true, camera=true, moving=false, fading=false, storage_ok=true;
 static Vec player={30.25f,-50.125f,8.5f};
 static Save disk;
-static char last[256], hud[512];
+static char last[256], hud[1024];
 static uint64_t wall=1100;
-static unsigned voices,gestures;
+static unsigned gestures;
 static bool talking,conversation,still=true,busy,combat,muted,phone;
 static uint32_t scenario,active_scene,clears;
-static char spoken[60], last_foley[60];
+static char last_foley[60];
 static unsigned foley,variation,active_frames,resets;
 static unsigned dirt_set_calls,dirt_reset_calls,move_rate_calls,stam_dep_calls;
 static float last_dirt_level,last_move_rate=1.0f,last_stam_mult=1.0f;
 static bool show_ui;
-static int kero_live=1;
+static int kero_live=2; /* 2 = standalone built-in garment engine (normal stock Kerosene!) */
 static BNTelemetry mock_tel={.bone_status=1,.mesh_status=1,.tint_status=1,.bone_count=10,.mesh_lods=3,.mesh_verts_moved=512,.mesh_verts_clamped=0,.mesh_piece_id=0x123456789ABCDEF0ULL};
 static BNFrame sent;
+static uint64_t set_ped_a, set_ped_b;
+
+void visual_set_ped(uint64_t a, uint64_t b) {
+    set_ped_a = a;
+    set_ped_b = b;
+}
 
 int visual_write(const BNFrame *f, BNTelemetry *tel) {
     assert(f->who>=-1 && f->who<=1 && f->amount>=0.f && f->amount<=1.f &&
@@ -55,12 +61,6 @@ bool play_foley_named(const char *prefix, unsigned variant) {
     assert(prefix && *prefix && (variant==1 || variant==2));
     ++foley; variation=variant;
     snprintf(last_foley,sizeof last_foley,"%s%u",prefix,variant);
-    return true;
-}
-bool voice_play(int actor,const char *file,int variant) {
-    assert(variant>=1 && variant<=3);
-    voices++;
-    snprintf(spoken,sizeof spoken,"%c/%s%d",actor==JASON?'a':'b',file,variant);
     return true;
 }
 static bool record,have_counts;
@@ -200,7 +200,7 @@ void drawImage(int texture,float x,float y,float w,float h,float opacity) {
 void logLine(const char *s) { assert(s && *s); }
 void showNotification(const char *s) { ++notifications; snprintf(last,sizeof last,"%s",s); }
 bool load_files(Needs *s) {
-    if (muted) s->cfg.voices=s->cfg.gestures=s->cfg.subtitles=s->cfg.foley=false;
+    if (muted) s->cfg.gestures=s->cfg.subtitles=s->cfg.foley=false;
     if (show_ui) s->cfg.immersive=false;
     if (writes) s->save=disk;
     return storage_ok;
@@ -244,10 +244,10 @@ int main(int argc,char **argv) {
     missing=0x6471F11FF69D8A77ULL; assert(!plugin_start() && !commands && strstr(last,"Missing native"));
     missing=0; assert(plugin_start());
     record=argc==2; frame(100); record=false;
-    assert(texts && boxes && !images && strstr(hud,"Jason|") && strstr(hud,"25%|") && strstr(hud,"10%|") && strstr(hud,"All good|"));
+    assert(texts && boxes && !images && strstr(hud,"Jason|") && strstr(hud,"15%|") && strstr(hud,"5%|") && strstr(hud,"All good|"));
     unsigned clean_boxes=boxes;
     unsigned total=commands; frame(16); assert(commands==total && texts && boxes);
-    puts("PASS  build/native guards, bottom-left yellow/brown bars, sample throttling");
+    puts("PASS  build/native guards, slower starting meters (15%/5%), sample throttling");
 
     /* Character switching, marking, visits, and verified restroom animations + quick-leak pee audio */
     who=0x072B3FF4; key(33,false); /* mark spot for Jason */
@@ -263,15 +263,16 @@ int main(int argc,char **argv) {
     assert(disk.player[1].level[1]==0);
     puts("PASS  character switches, saved spots, Pee (Male) + quick-leak pee audio & full stops");
 
-    /* Kerosene 33-row menu */
+    /* Stock Kerosene 34-row menu (ABI v1) */
     KeroseneAddonInfoV1 about={0};
-    assert(!kerosene_addon_info(&about) && about.abi_major==1 && !strcmp(about.version,"0.6.0"));
+    assert(!kerosene_addon_info(&about) && about.abi_major==1 && !strcmp(about.version,"0.7.0"));
     KeroseneApiV1 api={.size=sizeof api,.abi_major=1,.register_tick=bind_tick,.menu_create=menu,
                         .add_action=add,.add_info=info,.get_state=current_state};
-    assert(!kerosene_addon_init(&api) && rows==33 && status && menu_tick);
+    assert(!kerosene_addon_init(&api) && rows==34 && status && menu_tick);
     unsigned idx_clean=find_menu("Instant clean"), idx_pause=find_menu("Pause"),
              idx_hud_pos=find_menu("Move bars"), idx_splat=find_menu("screen splat"),
-             idx_debuff=find_menu("movement & stamina debuff"),
+             idx_debuff=find_menu("desperation & accident debuff"),
+             idx_mini=find_menu("Hold-It minigame"),
              idx_acc=find_menu("bowel accident"), idx_acc_wet=find_menu("bladder accident"),
              idx_meal=find_menu("missed meal"), idx_drink=find_menu("missed drink"),
              idx_hero=find_menu("Showcase Sweatpants"), idx_export=find_menu("Export worn pants"),
@@ -281,39 +282,63 @@ int main(int argc,char **argv) {
              idx_widen=find_menu("box widen"), idx_tint=find_menu("pants-only wet/mess tint"),
              idx_dirt=find_menu("lower-zone darkening"), idx_diag=find_menu("diagnostics"),
              idx_timed_wet=find_menu("Timed bladder");
-    (void)idx_drink; (void)idx_clean; (void)idx_acc_wet;
+    (void)idx_clean; (void)idx_acc_wet; (void)idx_timed_wet;
     actions[idx_pause](users[idx_pause]); frame(1);
     char out[160]; status(NULL,out,sizeof out); assert(!strcmp(out,"Paused"));
     actions[idx_pause](users[idx_pause]); frame(1); frame(100); assert(texts>0);
-    /* Cycle all 3 HUD dock positions (Below Health, Beside Health, Above Minimap) */
+    /* Cycle all 3 HUD dock positions */
     actions[idx_hud_pos](users[idx_hud_pos]); frame(100); assert(strstr(last,"Beside"));
     actions[idx_hud_pos](users[idx_hud_pos]); frame(100); assert(strstr(last,"Above"));
     actions[idx_hud_pos](users[idx_hud_pos]); frame(100); assert(strstr(last,"Below"));
-    puts("PASS  Kerosene 0.6.0 33-row menu, 3 HUD dock positions, status telemetry, and pause");
+    puts("PASS  Stock Kerosene 0.7.0 34-row menu, 3 HUD dock positions, status telemetry & pause");
+
+    /* 50% / 80% / 100% desperation strain + active 100% Hold-It Minigame HUD + menu_open pause */
+    who=0x072B3FF4; writes=0;
+    assert(plugin_start()); frame(100);
+    cam_shakes=0; last_move_rate=1.0f; last_stam_mult=1.0f;
+    /* Push Bladder from 15% -> 57% (3 drinks = +42%) -> 50% tier! */
+    for (int i=0;i<3;i++) { actions[idx_drink](users[idx_drink]); frame(100); }
+    assert(strstr(hud,"Getting full|") && last_stam_mult>1.05f && fabsf(last_move_rate-1.0f)<0.001f);
+    /* Push Bladder from 57% -> 85% (2 more drinks = +28%) -> 80% Desperate tier + move debuff + jolt! */
+    for (int i=0;i<2;i++) { actions[idx_drink](users[idx_drink]); frame(100); }
+    assert(strstr(hud,"Desperate!|") && strstr(hud,"DEBUFF:") && last_move_rate<0.95f && cam_shakes>=1);
+    /* Push Bladder to 100% (2 more drinks) -> launches HOLD IT! [H] minigame HUD! */
+    for (int i=0;i<2;i++) { actions[idx_drink](users[idx_drink]); frame(100); }
+    frame(100);
+    assert(strstr(hud,"HOLD IT!  [H]|") && last_move_rate<0.88f);
+    /* Opening Kerosene menu hides minigame HUD & blocks hotkeys */
+    flags=KEROSENE_STATE_MENU_OPEN; menu_tick(NULL,0.016); frame(16);
+    assert(!strstr(hud,"HOLD IT!  [H]|"));
+    flags=0; menu_tick(NULL,0.016); frame(16);
+    assert(strstr(hud,"HOLD IT!  [H]|"));
+    /* Toggle minigame off cleanly clears minigame UI */
+    actions[idx_mini](users[idx_mini]); frame(100);
+    assert(!strstr(hud,"HOLD IT!  [H]|"));
+    actions[idx_mini](users[idx_mini]); frame(100);
+    puts("PASS  50%/80%/100% desperation debuffs, Hold-It [H] minigame HUD & menu-open pause");
 
     /* 3-stage stacking + ONE big drunk-style screen splat + menu-open pause + JOLT_SHAKE + Instant Clean */
     who=0x072B3FF4; writes=0;
     assert(plugin_start()); frame(100);
-    voices=gestures=foley=active_frames=resets=dirt_set_calls=dirt_reset_calls=cam_shakes=0;
+    gestures=foley=active_frames=resets=dirt_set_calls=dirt_reset_calls=cam_shakes=0;
     actions[idx_meal](users[idx_meal]); frame(100);
     actions[idx_meal](users[idx_meal]); frame(100);
     key(35,true); /* bowel accident -> JOLT_SHAKE + brown splat launches into ONE big swaying overlay! */
     assert(disk.player[0].stains==SOILED && cam_shakes==1);
     steps(6); assert(foley==1 && strstr(last_foley,"accident_bulky"));
     steps(22); assert(fabsf(sent.amount-1.0f)<0.001f && sent.mess_type==BN_MESS_BULKY && sent.mess_stage==1);
+    assert(set_ped_a==11 && set_ped_b==0xFEEDBEEF00112233ULL); /* Standalone ped handle wired! */
     assert(last_move_rate<0.92f && last_stam_mult>1.25f);
     steps(45); assert(strstr(hud,"Full blowout|") && strstr(hud,"DEBUFF:"));
-    steps(6); assert(images==1 && last_img_tex==102); /* ONE big brown drawImage splat active! */
-    /* Opening Kerosene's menu cleanly pauses the big screen splat so it never blocks the menu! */
+    steps(6); assert(images==1 && last_img_tex==102);
     flags=KEROSENE_STATE_MENU_OPEN; menu_tick(NULL,0.016); frame(16);
     assert(images==0);
     flags=0; menu_tick(NULL,0.016); frame(16);
     assert(images==1 && last_img_tex==102);
-    /* Second bowel accident -> Double mess (stage 2) + overload voice cue! */
+    /* Second bowel accident -> Double mess (stage 2) */
     actions[idx_acc](users[idx_acc]); frame(100);
     assert(sent.mess_stage==2);
-    steps(35); assert(strstr(spoken,"a/overload"));
-    steps(40); assert(strstr(hud,"Double mess|"));
+    steps(75); assert(strstr(hud,"Double mess|"));
     /* Third bowel accident -> Overloaded (stage 3) -> stronger debuff! */
     actions[idx_acc](users[idx_acc]); frame(100);
     assert(sent.mess_stage==3);
@@ -324,9 +349,9 @@ int main(int argc,char **argv) {
     assert(!disk.player[0].stains && sent.amount==0.f && sent.wet_amount==0.f && writes==w_before+1);
     assert(fabsf(last_move_rate-1.0f)<0.001f && fabsf(last_stam_mult-1.0f)<0.001f);
     assert(strstr(hud,"All good|") && images==0 && boxes<=clean_boxes+6);
-    puts("PASS  big drawImage screen splat, menu-open pause, JOLT_SHAKE, debuff, and Alt+Bksp reset");
+    puts("PASS  big drawImage splat, menu-open pause, standalone ped wiring, debuff & Alt+Bksp reset");
 
-    /* All 8 persistent Alt+7 preview modes (incl. Overloaded + yellow & brown big splats) + Clear Preview */
+    /* All 8 persistent Alt+7 preview modes + Clear Preview */
     fixture_id=0; who=0xD058819F; writes=0;
     dirt_set_calls=dirt_reset_calls=0;
     assert(plugin_start()); frame(100);
@@ -338,33 +363,31 @@ int main(int argc,char **argv) {
     key(55,true); frame(100); assert(sent.wet_type==BN_WET_FULL && (sent.flags&BN_FLAG_TINT));
     key(55,true); frame(100); assert(sent.wet_type==BN_WET_DRENCH && (sent.flags&BN_FLAG_TINT));
     key(55,true); frame(100); assert(sent.mess_type==BN_MESS_BULKY && sent.wet_type==BN_WET_FULL);
-    steps(6); assert(images==2); /* Both big yellow AND brown drawImage splats active! */
+    steps(6); assert(images==2);
     actions[idx_dirt](users[idx_dirt]); frame(100); assert(dirt_set_calls==1);
     actions[idx_clear_prev](users[idx_clear_prev]); frame(100);
     assert(sent.amount==0.f && sent.wet_amount==0.f && dirt_reset_calls==1 && !writes && images==0);
     puts("PASS  8-mode Alt+7 live preview + dual big drawImage splats + zero PED wetness calls");
 
-    /* Alt + Delete (VK 46) Total Drench pee accident -> JOLT_SHAKE + wet_drench foley/voice + big yellow splat + sink wash-up */
+    /* Alt + Delete (VK 46) Total Drench pee accident -> foley (zero AI voice!), big yellow splat & sink wash */
     assert(plugin_start()); frame(100);
-    foley=0; cam_shakes=0; spoken[0]=0;
+    foley=0; cam_shakes=0;
     actions[idx_wet_style](users[idx_wet_style]); frame(1);
     actions[idx_wet_style](users[idx_wet_style]); frame(1);
     actions[idx_wet_style](users[idx_wet_style]); frame(1);
     assert(strstr(last,"Total drench"));
-    key(46,true); /* Alt + Delete triggers pee accident directly! */
+    key(46,true);
     assert(disk.player[1].stains==WET && cam_shakes==1);
     steps(6); assert(foley==1 && strstr(last_foley,"wet_drench"));
-    steps(26); assert(strstr(spoken,"b/wet_drench"));
-    steps(45); assert(strstr(hud,"Total drench|") && last_move_rate<0.92f);
-    steps(6); assert(images==1 && last_img_tex==101); /* ONE big yellow drawImage splat active! */
-    /* Lucia washes up at sink -> triggers Mirror Oversink (0x1F808E07) and clears debuff & splat! */
+    steps(70); assert(strstr(hud,"Total drench|") && last_move_rate<0.92f);
+    steps(6); assert(images==1 && last_img_tex==101);
     fixture_id=0x82006a5f7b617900ULL; scenario=0;
     key(34,false); frame(100); assert(scenario==0x1F808E07u);
     frame(1500); frame(1500);
     assert(!disk.player[1].stains && sent.wet_amount==0.f && fabsf(last_move_rate-1.0f)<0.001f && images==0);
-    puts("PASS  Alt+Delete pee hotkey, wet_drench foley/voice, big yellow splat & Mirror Oversink wash");
+    puts("PASS  Alt+Delete pee hotkey, organic foley (no AI voice), yellow splat & Mirror Oversink wash");
 
-    /* Hero pants, Blender OBJ commands, splat/debuff/layer toggles, diagnostics */
+    /* Hero pants, Blender OBJ commands, toggles, standalone telemetry status, clean shutdown */
     actions[idx_hero](users[idx_hero]); frame(100); assert(sent.cmd_seq==1 && sent.cmd_code==BN_CMD_EQUIP_HERO);
     actions[idx_export](users[idx_export]); frame(100); assert(sent.cmd_seq==2 && sent.cmd_code==BN_CMD_EXPORT_OBJ);
     actions[idx_reload](users[idx_reload]); frame(100); assert(sent.cmd_seq==3 && sent.cmd_code==BN_CMD_RELOAD_MORPH);
@@ -377,9 +400,8 @@ int main(int argc,char **argv) {
     actions[idx_tint](users[idx_tint]); frame(1);
     actions[idx_diag](users[idx_diag]); frame(100);
     assert(sent.diag_seq==1);
-    key(57,true); assert(strstr(last,"Bones(10)") && strstr(last,"Tint on"));
-    (void)idx_timed_wet;
+    key(57,true); assert(strstr(last,"Bones(10)") && strstr(last,"Tint on") && strstr(last,"(Standalone)"));
     kerosene_addon_shutdown();
-    puts("PASS  Showcase Sweatpants, Blender OBJ commands, toggles, telemetry, and clean shutdown");
+    puts("PASS  Showcase Sweatpants, Blender OBJ commands, standalone telemetry & clean shutdown");
     return 0;
 }

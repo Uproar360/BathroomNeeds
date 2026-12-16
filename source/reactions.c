@@ -92,12 +92,12 @@ static bool available(Ref ped,bool starting) {
 }
 static uint32_t idle_for(Cue line, int who, unsigned toggle) {
     switch (line) {
-    case B70: return (toggle & 1u) ? wait_idle2 : wait_idle1;
-    case G70: return (toggle & 1u) ? stressed : wait_idle2;
-    case B90: return stressed;
+    case B50: return (toggle & 1u) ? wait_idle2 : wait_idle1;
+    case G50: return (toggle & 1u) ? stressed : wait_idle2;
+    case B80: return stressed;
     case B100: return (who == JASON && (toggle & 1u)) ? tweak_male : stressed;
     case GOT_LEAK: case GOT_WET: case GOT_DRENCH: return stressed;
-    case G90: case G100: case GOT_SOILED: case GOT_OVERLOAD: case GOT_BOTH: return ill;
+    case G80: case G100: case GOT_SOILED: case GOT_OVERLOAD: case GOT_BOTH: return ill;
     case RELIEF: case CLEANED: return spent;
     default: return 0;
     }
@@ -124,9 +124,9 @@ static void gesture(Ref ped, Cue line, uint32_t t) {
     uint32_t scene=idle_for(line, r.who, r.anim_toggle++);
     if (!scene) return;
     unsigned duration=1750;
-    if (line==B70 || line==G70) duration=1650;
+    if (line==B50 || line==G50) duration=1650;
     else if (line==RELIEF || line==CLEANED) duration=1800;
-    else if (line==B90 || line==G90 || line==B100 || line==G100) duration=2150;
+    else if (line==B80 || line==G80 || line==B100 || line==G100) duration=2150;
     else if (line==GOT_LEAK) duration=2250;
     else if (line==GOT_WET) duration=2900;
     else if (line==GOT_DRENCH) duration=3500;
@@ -178,21 +178,12 @@ static void enqueue(Cue line,bool preview,const Config *c,uint32_t t) {
     r.preview=preview;
     r.staged=is_accident_cue(line);
     r.foley=r.staged && c->foley && r.speech_ok;
-    r.pending=c->subtitles || (c->voices && r.speech_ok);
+    r.pending=c->subtitles;
     r.gesture=c->gestures && r.motion_ok && idle_for(line, r.who, r.anim_toggle)!=0;
 }
-static void speak(const Config *c,uint32_t t) {
-    int index=(int)(r.takes[r.who][r.line]++ % (unsigned)VOICE_TAKES);
-    const char *name=clips[r.line];
-    bool ok=false;
-    if (c->voices && r.speech_ok) ok=voice_play(r.who,name,index+1);
-    if (c->debug || (c->voices && r.speech_ok && !ok)) {
-        char buf[144];
-        snprintf(buf,sizeof buf,"Bathroom Needs | Voice %c/%s%d.wav %s",
-                 r.who==JASON?'a':'b',name,index+1,ok ? "started" : "silent, busy or missing");
-        logLine(buf);
-    }
-    r.caption=c->subtitles ? scripts[r.line][r.who*VOICE_TAKES+index] : NULL;
+static void show_caption(const Config *c,uint32_t t) {
+    int index=(int)(r.takes[r.who][r.line]++ % (unsigned)CAPTION_TAKES);
+    r.caption=c->subtitles ? scripts[r.line][r.who*CAPTION_TAKES+index] : NULL;
     r.subtitle_at=t;
     r.pending=false;
     r.playing=true;
@@ -238,7 +229,7 @@ static void sequence(const Needs *s,Ref ped,uint32_t t,bool menu) {
         if (s->cfg.debug) logLine(played ? "Bathroom Needs | Accident sound started." :
                                          "Bathroom Needs | Accident sound unavailable or busy.");
     }
-    if (r.pending && age>=2900 && (!r.playing || t-r.last>=3200)) speak(&s->cfg,t);
+    if (r.pending && age>=2900 && (!r.playing || t-r.last>=3200)) show_caption(&s->cfg,t);
 }
 void react_sample(const Needs *s,Ref ped,bool hide,bool menu,bool preview) {
     const Sample *p=&s->prev;
@@ -305,9 +296,10 @@ void react_sample(const Needs *s,Ref ped,bool hide,bool menu,bool preview) {
         }
     }
     else if (s->cue!=QUIET) enqueue(s->cue,preview,&s->cfg,t);
-    else if (a->level[worst]>=90) {
-        if (!r.pending && !r.gesture && t-r.remind>=45000) {
-            Cue reminder=(Cue)((a->level[worst]>=100 ? B100 : B90)+worst);
+    else if (a->level[worst]>=80) {
+        uint32_t remind_gap = a->level[worst]>=100 ? 20000u : 35000u;
+        if (!r.pending && !r.gesture && t-r.remind>=remind_gap) {
+            Cue reminder=(Cue)((a->level[worst]>=100 ? B100 : B80)+worst);
             enqueue(reminder,false,&s->cfg,t);
         }
     } else {
@@ -332,9 +324,9 @@ void react_sample(const Needs *s,Ref ped,bool hide,bool menu,bool preview) {
            allow the last short line to finish. No queue of old complaints. */
         uint32_t gap=r.preview || r.line>=B100 ? 3200 : 6500;
         if (r.playing && t-r.last<gap) return;
-        speak(&s->cfg,t);
+        show_caption(&s->cfg,t);
     }
-    uint32_t wait_ms = (r.line >= B90 && r.line <= G100) ? 280u : 420u;
+    uint32_t wait_ms = (r.line >= B80 && r.line <= G100) ? 280u : 420u;
     try_idle(s,ped,t,wait_ms);
 }
 void draw_subtitle(const Needs *s) {

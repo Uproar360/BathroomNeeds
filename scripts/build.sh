@@ -7,7 +7,7 @@ cd "$ROOT"
 MODE="${1:-test}"
 ZIG_BIN="${ZIG:-zig}"
 BUILD_DIR="${BUILD_DIR:-/tmp/bn_ci_build}"
-DIST_ZIP="${DIST_ZIP:-$ROOT/dist/BathroomNeeds-LARP-0.6.0.zip}"
+DIST_ZIP="${DIST_ZIP:-$ROOT/dist/BathroomNeeds-LARP-0.7.0.zip}"
 
 run_tests() {
     echo "==> Running offline test suites (-Wall -Wextra -Werror)..."
@@ -30,13 +30,24 @@ run_tests() {
 }
 
 build_plugin() {
-    echo "==> Cross-compiling mods/BathroomNeeds.asi with $ZIG_BIN..."
-    mkdir -p "$BUILD_DIR"
+    echo "==> Cross-compiling mods/BathroomNeeds.asi (with built-in standalone garment engine) using $ZIG_BIN..."
+    mkdir -p "$BUILD_DIR/obj"
     "$ZIG_BIN" dlltool -m i386:x86-64 -d source/ViceHook.def -l "$BUILD_DIR/ViceHook.lib"
-    "$ZIG_BIN" cc -target x86_64-windows-gnu -std=c11 -O2 -s -Wall -Wextra -Werror -shared \
-        source/plugin.c source/needs.c source/state.c source/hud.c source/tracking.c \
-        source/clothing.c source/reactions.c source/windows.c \
-        "$BUILD_DIR/ViceHook.lib" -lwinmm -lm -o mods/BathroomNeeds.asi
+    local c_objs=()
+    for src in source/plugin.c source/needs.c source/state.c source/hud.c \
+               source/tracking.c source/clothing.c source/reactions.c source/windows.c; do
+        local obj="$BUILD_DIR/obj/$(basename "${src%.c}").o"
+        "$ZIG_BIN" cc -target x86_64-windows-gnu -std=c11 -O2 -Wall -Wextra -Werror \
+            -c "$src" -o "$obj"
+        c_objs+=("$obj")
+    done
+    local cpp_obj="$BUILD_DIR/obj/garment_standalone.o"
+    "$ZIG_BIN" c++ -fms-extensions -fno-sanitize=all -D_CRT_SECURE_NO_WARNINGS \
+        -target x86_64-windows-gnu -std=c++17 -O2 -Wall -Wextra -Werror \
+        -c source/garment_standalone.cpp -o "$cpp_obj"
+    "$ZIG_BIN" c++ -target x86_64-windows-gnu -shared -O2 -s \
+        "${c_objs[@]}" "$cpp_obj" \
+        "$BUILD_DIR/ViceHook.lib" -lwinmm -lkernel32 -o mods/BathroomNeeds.asi
     ls -lh mods/BathroomNeeds.asi
 }
 
@@ -46,7 +57,7 @@ build_kerosene() {
         echo "ERROR: Set KEROSENE_SRC=/path/to/ACDevkit/Kerosene (commit ed2c0613067c97b11d9ae04e0d80580c20121819)." >&2
         exit 1
     fi
-    echo "==> Cross-compiling Shape/Kerosene.asi with $ZIG_BIN..."
+    echo "==> Cross-compiling optional Shape/Kerosene.asi with $ZIG_BIN..."
     rm -rf "$BUILD_DIR/kero_build"
     ZIG="$ZIG_BIN" python3 Shape/rebuild.py "$ksrc" "$BUILD_DIR/kero_build"
     cp "$BUILD_DIR/kero_build/Kerosene.asi" Shape/Kerosene.asi
@@ -67,14 +78,22 @@ assert struct.unpack_from('<H', bn, pe_off+4)[0] == 0x8664
 
 for s in (b'kerosene_addon_info', b'kerosene_addon_init', b'kerosene_addon_shutdown',
           b'createTexture', b'drawImage', b'splat_yellow.png', b'splat_brown.png',
-          'WetAccidentKey'.encode('utf-16-le')):
+          b'Standalone 1.0.2.1 garment runtime ready',
+          'WetAccidentKey'.encode('utf-16-le'),
+          'HoldKey'.encode('utf-16-le'),
+          'DesperationMinigame'.encode('utf-16-le')):
     assert s in bn, f'Missing {s!r} in BathroomNeeds.asi'
+
+for bad_dll in (b'libstdc++-6.dll', b'libgcc_s_seh-1.dll', b'libwinpthread-1.dll'):
+    assert bad_dll not in bn, f'Unexpected dynamic runtime dependency {bad_dll!r} in BathroomNeeds.asi!'
 
 for h in (0x150500A642E44E63, 0x8F175D3406300A44, 0xF84ACFE64AB7A1B6,
           0x255BC181638DF889, 0x44CB6447D2571AA0):
     assert struct.pack('<Q', h) not in bn, f'Banned PED wetness hash {hex(h)} in BathroomNeeds.asi!'
 
 assert struct.pack('<Q', 0xAFADFAD6264CE4B9) in bn, 'Missing CAM::SHAKE_GAMEPLAY_CAM hash'
+assert not Path('mods/BathroomNeeds/voices/a').exists(), 'AI voice folder voices/a still exists!'
+assert not Path('mods/BathroomNeeds/voices/b').exists(), 'AI voice folder voices/b still exists!'
 
 kpath = Path('Shape/Kerosene.asi')
 if kpath.exists():

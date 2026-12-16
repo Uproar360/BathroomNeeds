@@ -3,8 +3,10 @@
 
 /* All global PED::*WETNESS* natives have been permanently REMOVED (live testing in 1.0.2.1
    confirmed they soak the entire character model, head to toe).
-   Pants-only wet/mess darkening now runs strictly on the equipped pants material slot via
-   Kerosene's 0x4d36f0 tiletint path (BN_FLAG_TINT) — zero wet head/shirt/skin, zero ReShade. */
+   Pants-only wet/mess darkening runs strictly on the equipped pants material slot via
+   the verified 0x4D36F0 tiletint path (built-in standalone engine for stock Kerosene OR
+   optional Shape/Kerosene.asi companion) — zero wet head/shirt/skin, zero ReShade. */
+#define ENTITY_EXISTS   UINT64_C(0xD1F0E9882BD42914) /* ENTITY::DOES_ENTITY_EXIST */
 #define DIRT_ZONE_SET   UINT64_C(0x5599F0AA2537F0C7) /* PERSCHAR::_SET_PERSCHAR_DIRT_ZONE_LEVEL */
 #define DIRT_ZONE_RESET UINT64_C(0x1BEBB141206D576B) /* PERSCHAR::_RESET_SPECIFIC_PERSCHAR_DIRT_ZONE_BY_HASH */
 #define MOVE_RATE_SET   UINT64_C(0x5AF5C62EF7A407F0) /* PED::SET_PED_MOVE_RATE_OVERRIDE (verified in Kerosene) */
@@ -21,7 +23,7 @@ static struct {
     bool dirt_applied, debuff_applied;
     int who, kero_live, dirt_who;
     int last_dirt_step, last_stam_step;
-    uint32_t sent_diag, sent_cmd;
+    uint32_t sent_diag, sent_cmd, sent_cmd_code;
     uint64_t last_idle;
     Ref actor;
     unsigned prior;
@@ -35,18 +37,24 @@ static inline void push_f32(float v) {
     nativePush64((uint64_t)bits);
 }
 
+static bool ped_exists(Ref ped) {
+    if (!(ped.a | ped.b)) return false;
+    begin_entity(ENTITY_EXISTS, ped);
+    return (uint32_t)nativeCall()[0] != 0;
+}
+
 static uint32_t char_hash_for(int who) {
     return who == JASON ? CHAR_JASON : CHAR_LUCIA;
 }
 
 static void format_report(int live, const BNTelemetry *t) {
     if (live <= 0) {
-        snprintf(fx.report, sizeof fx.report, "Garment build offline (install Shape/Kerosene.asi)");
+        snprintf(fx.report, sizeof fx.report, "Garment engine unavailable (needs 1.0.2.1)");
         return;
     }
     char bones[32], mesh[44], tint[28];
     if (t->bone_status > 0) snprintf(bones, sizeof bones, "Bones(%u)", t->bone_count);
-    else if (t->bone_status == -1) snprintf(bones, sizeof bones, "Bones no-hook");
+    else if (t->bone_status == -1) snprintf(bones, sizeof bones, "Bones skipped");
     else if (t->bone_status == -2) snprintf(bones, sizeof bones, "Bones none");
     else snprintf(bones, sizeof bones, "Bones ready");
 
@@ -62,13 +70,16 @@ static void format_report(int live, const BNTelemetry *t) {
     else if (t->tint_status == -1) snprintf(tint, sizeof tint, "Tint off");
     else snprintf(tint, sizeof tint, "Tint ready");
 
-    snprintf(fx.report, sizeof fx.report, "%s | %s | %s", bones, mesh, tint);
+    if (live == 2)
+        snprintf(fx.report, sizeof fx.report, "%s | %s | %s (Standalone)", bones, mesh, tint);
+    else
+        snprintf(fx.report, sizeof fx.report, "%s | %s | %s", bones, mesh, tint);
 }
 
-static void transmit(const BNFrame *frame) {
+static bool transmit(const BNFrame *frame) {
     BNTelemetry tel = {0};
     int live = visual_write(frame, &tel);
-    if (live < 0) return;
+    if (live < 0) return false;
     bool changed = live != fx.kero_live || memcmp(&tel, &fx.tel, sizeof tel) != 0;
     fx.kero_live = live;
     fx.tel = tel;
@@ -76,6 +87,7 @@ static void transmit(const BNFrame *frame) {
         format_report(live, &tel);
         if (fx.debug) logLine(fx.report);
     }
+    return true;
 }
 
 static void clear_lower_dirt(void) {
@@ -99,7 +111,7 @@ static void clear_lower_dirt(void) {
 
 static void clear_movement_debuff(Ref ped) {
     if (!fx.debuff_applied) return;
-    if (ped.a | ped.b) {
+    if (ped_exists(ped)) {
         if (fx.can_move_rate) {
             begin_entity(MOVE_RATE_SET, ped);
             push_f32(1.0f);
@@ -116,12 +128,32 @@ static void clear_movement_debuff(Ref ped) {
 }
 
 static void apply_movement_debuff(const Needs *s, Ref ped, unsigned saved_stains, int who) {
-    if (!s->cfg.accident_debuff || !saved_stains || !(ped.a | ped.b)) {
+    if (!s->cfg.accident_debuff || !(ped.a | ped.b) || who < 0 || who >= PLAYERS) {
         clear_movement_debuff(ped);
         return;
     }
+    const Profile *pr = &s->save.player[who];
+    double bld = pr->level[BLADDER];
+    double bwl = pr->level[BOWELS];
+    double peak = fmax(bld, bwl);
+
     float penalty = 0.0f;
     float stam_mult = 1.0f;
+
+    /* Escalating desperation strain (50% mild stamina, 80% noticeable drag, 100% heavy clenching) */
+    if (peak >= 100.0) {
+        penalty += (bwl >= 100.0 ? 0.17f : 0.14f);
+        if (bld >= 100.0 && bwl >= 100.0) penalty += 0.03f;
+        stam_mult += 0.65f;
+    } else if (peak >= 80.0) {
+        penalty += (bwl >= 80.0 ? 0.10f : 0.07f);
+        if (bld >= 80.0 && bwl >= 80.0) penalty += 0.02f;
+        stam_mult += (bwl >= 80.0 ? 0.42f : 0.35f);
+    } else if (peak >= 50.0) {
+        stam_mult += 0.12f;
+    }
+
+    /* Post-accident soggy/heavy stain drag */
     if (saved_stains & WET) {
         WetKind wk = s->wet_kind[who];
         penalty += wk == WET_DRENCH ? 0.12f : wk == WET_FULL ? 0.08f : 0.05f;
@@ -132,12 +164,21 @@ static void apply_movement_debuff(const Needs *s, Ref ped, unsigned saved_stains
         penalty += stg >= 3u ? 0.22f : stg == 2u ? 0.17f : 0.12f;
         stam_mult += stg >= 3u ? 0.75f : stg == 2u ? 0.55f : 0.35f;
     }
-    if (penalty > 0.24f) penalty = 0.24f;
+
+    if (penalty <= 0.0f && stam_mult <= 1.001f) {
+        clear_movement_debuff(ped);
+        return;
+    }
+    if (penalty > 0.26f) penalty = 0.26f;
     if (stam_mult > 1.95f) stam_mult = 1.95f;
 
-    if (fx.can_move_rate) {
+    if (fx.can_move_rate && penalty > 0.0f) {
         begin_entity(MOVE_RATE_SET, ped);
         push_f32(1.0f - penalty);
+        nativeCall();
+    } else if (fx.can_move_rate && fx.debuff_applied) {
+        begin_entity(MOVE_RATE_SET, ped);
+        push_f32(1.0f);
         nativeCall();
     }
     int stam_step = (int)(stam_mult * 20.0f + 0.5f);
@@ -176,12 +217,21 @@ static void apply_experimental_dirt(const Config *cfg, int who,
 
 const char *clothes_status(void) { return fx.report; }
 
+void clothes_clear_debuff(void) {
+    if (fx.debuff_applied) clear_movement_debuff(fx.actor);
+}
+
 void clothes_clear(uint64_t now) {
     if (fx.dirt_applied) clear_lower_dirt();
-    if (fx.debuff_applied) clear_movement_debuff(fx.actor);
     if (!fx.active && fx.last_idle && now - fx.last_idle < 450) return;
     fx.last_idle = now;
-    BNFrame blank = {.who = -1};
+    visual_set_ped(0, 0);
+    BNFrame blank = {
+        .who = -1,
+        .diag_seq = fx.sent_diag,
+        .cmd_seq = fx.sent_cmd,
+        .cmd_code = fx.sent_cmd_code
+    };
     transmit(&blank);
     fx.active = false;
 }
@@ -192,14 +242,14 @@ void clothes_init(const Config *cfg) {
     fx.kero_live = -1;
     fx.last_dirt_step = -1;
     fx.last_stam_step = -1;
-    strcpy(fx.report, "Waiting for Kerosene garment build");
+    strcpy(fx.report, "Garment engine ready");
     fx.can_dirt_zone = nativeExists(DIRT_ZONE_SET);
     fx.can_dirt_reset = nativeExists(DIRT_ZONE_RESET);
     fx.can_move_rate = nativeExists(MOVE_RATE_SET);
     fx.can_stamina_dep = nativeExists(STAMINA_DEP_SET);
     fx.can_cam_shake = nativeExists(CAM_SHAKE);
     clothes_clear(0);
-    logLine("Bathroom Needs 0.6.0 | Pants-only deformation, darkening & debuff active (zero global wetness, zero ReShade).");
+    logLine("Bathroom Needs 0.7.0 | Standalone garment engine + stock Kerosene support active (zero global wetness, zero ReShade).");
 }
 
 static bool same_actor(const Sample *p, Ref ped) {
@@ -220,7 +270,7 @@ void clothes_sample(Needs *s, Ref ped, bool menu, Action button) {
     if (button == INSTANT_CLEAN) {
         cancel_scene(s);
         clear_lower_dirt();
-        clear_movement_debuff(ped);
+        clear_movement_debuff((ped.a | ped.b) ? ped : fx.actor);
         fx.active = true; /* force immediate clean frame transmit */
     }
     if (button == VISUAL_STATUS) {
@@ -229,7 +279,7 @@ void clothes_sample(Needs *s, Ref ped, bool menu, Action button) {
         logLine(s->notice);
         char detail[240];
         snprintf(detail, sizeof detail,
-                 "Bathroom Needs 0.6.0 diag | mesh=%d bones=%d spring=%d widen=%d tint=%d splat=%d debuff=%d [exp: dirt=%d(%d)] piece=%016llX clamped=%u",
+                 "Bathroom Needs 0.7.0 diag | mesh=%d bones=%d spring=%d widen=%d tint=%d splat=%d debuff=%d [exp: dirt=%d(%d)] piece=%016llX clamped=%u",
                  s->cfg.garment_mesh, s->cfg.garment_bones, s->cfg.garment_spring,
                  s->cfg.mesh_widen_box, s->cfg.pants_tint, s->cfg.screen_splat, s->cfg.accident_debuff,
                  s->cfg.lower_dirt_zone, fx.can_dirt_zone,
@@ -260,19 +310,27 @@ void clothes_sample(Needs *s, Ref ped, bool menu, Action button) {
             clear_movement_debuff(ped);
         }
     } else if (event(s->cue)) {
-        bool same_preview = s->scene.running && s->scene.preview && s->scene.kind == s->cue;
         MessKind keep_mess = s->scene.mess;
         WetKind keep_wet = s->scene.wet;
         s->scene.preview = s->preview_requested;
         s->scene.kind = s->cue;
         s->scene.before = s->scene.preview ? saved : fx.prior;
-        if (same_preview) s->scene.before |= is_wet_cue(s->cue) ? WET : SOILED;
         s->scene.mess = s->scene.preview ? keep_mess : s->mess_kind[p->who];
         s->scene.wet = s->scene.preview ? keep_wet : s->wet_kind[p->who];
         s->scene.queued = true;
         s->scene.running = false;
     }
     fx.prior = saved;
+
+    /* Desperation spasm / 100% minigame slip camera jolt */
+    if (s->jolt_amp > 0.0f && !menu && fx.can_cam_shake && s->cfg.screen_splat) {
+        float amp = s->jolt_amp > 0.85f ? 0.85f : s->jolt_amp;
+        nativeInit(CAM_SHAKE);
+        nativePush64(SHAKE_JOLT);
+        push_f32(amp);
+        nativeCall();
+    }
+
     if (s->scene.queued) {
         if (menu) { s->cue = QUIET; return; }
         s->scene.queued = false;
@@ -293,7 +351,10 @@ void clothes_sample(Needs *s, Ref ped, bool menu, Action button) {
     if (!(saved | s->preview_hold) && !s->scene.running && !s->scene.queued) {
         clear_lower_dirt();
     }
-    if (!saved || !s->cfg.accident_debuff) {
+    /* Apply desperation / stain movement & stamina strain (clears cleanly below 50% or in vehicles) */
+    if (p->on_foot && !s->visit.active) {
+        apply_movement_debuff(s, ped, saved, p->who);
+    } else {
         clear_movement_debuff(ped);
     }
 }
@@ -312,10 +373,10 @@ static float ease(uint32_t t, uint32_t begin, uint32_t end) {
     return x * x * (3.0f - 2.0f * x);
 }
 
-void clothes_frame(const Needs *s, Ref ped, uint32_t now) {
+void clothes_frame(const Needs *s, Ref ped, uint32_t game_ms, uint64_t wall_ms) {
     const Sample *p = &s->prev;
     if (!same_actor(p, ped) || !clothes_wanted(s)) {
-        clothes_clear(now);
+        clothes_clear(wall_ms);
         return;
     }
     unsigned saved = s->save.player[p->who].stains;
@@ -330,7 +391,7 @@ void clothes_frame(const Needs *s, Ref ped, uint32_t now) {
     unsigned stage = (s->preview_hold & SOILED) ? s->preview_stage :
                      (saved & SOILED) ? s->mess_stage[p->who] : 1u;
 
-    uint32_t age = now - s->scene.start;
+    uint32_t age = game_ms - s->scene.start;
     if (s->scene.running && age < 7200) {
         if (!(s->scene.before & SOILED) && !is_wet_cue(s->scene.kind)) {
             mess = (s->preview_hold & SOILED) ? 1.0f : (0.46f * ease(age, 970, 1570) + 0.54f * ease(age, 1850, 2680));
@@ -371,10 +432,13 @@ void clothes_frame(const Needs *s, Ref ped, uint32_t now) {
         .cmd_seq = s->cmd_seq,
         .cmd_code = s->cmd_code
     };
-    transmit(&packet);
-    fx.sent_diag = s->diag_seq;
-    fx.sent_cmd = s->cmd_seq;
-    fx.active = (mess > 0.0f || wet > 0.0f);
+    visual_set_ped(ped.a, ped.b);
+    if (transmit(&packet)) {
+        fx.sent_diag = s->diag_seq;
+        fx.sent_cmd = s->cmd_seq;
+        fx.sent_cmd_code = s->cmd_code;
+        fx.active = (mess > 0.0f || wet > 0.0f);
+    }
 
     apply_experimental_dirt(&s->cfg, p->who, wet, wtype, mess, mtype);
     apply_movement_debuff(s, ped, saved, p->who);
