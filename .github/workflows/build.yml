@@ -1,0 +1,41 @@
+name: Test & Build Bathroom Needs (Windows x64)
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Zig 0.14.1
+        run: |
+          curl -sSL https://ziglang.org/download/0.14.1/zig-linux-x86_64-0.14.1.tar.xz -o /tmp/zig.tar.xz
+          tar -xf /tmp/zig.tar.xz -C /tmp
+          echo "/tmp/zig-linux-x86_64-0.14.1" >> "$GITHUB_PATH"
+          /tmp/zig-linux-x86_64-0.14.1/zig version
+
+      - name: Checkout pinned ACDevkit/Kerosene (0.12.1-alpha)
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/ACDevkit/Kerosene.git /tmp/Kerosene
+          git -C /tmp/Kerosene checkout ed2c0613067c97b11d9ae04e0d80580c20121819
+
+      - name: Run all 3 offline test suites, build both .asi plugins & package ZIP
+        env:
+          KEROSENE_SRC: /tmp/Kerosene
+          DIST_ZIP: dist/BathroomNeeds-LARP-0.6.0.zip
+        run: |
+          chmod +x scripts/build.sh
+          ./scripts/build.sh all
+
+      - name: Upload ready-to-install BathroomNeeds-LARP-0.6.0.zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: BathroomNeeds-LARP-0.6.0
+          path: dist/BathroomNeeds-LARP-0.6.0.zip
+          retention-days: 30

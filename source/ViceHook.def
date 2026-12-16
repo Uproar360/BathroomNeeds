@@ -1,0 +1,18 @@
+LIBRARY ViceHook.dll
+EXPORTS
+    scriptRegister
+    scriptUnregister
+    scriptWait
+    nativeInit
+    nativePush64
+    nativeCall
+    nativeExists
+    keyboardHandlerRegister
+    keyboardHandlerUnregister
+    drawRect
+    drawText
+    createTexture
+    drawImage
+    showNotification
+    getGameVersion
+    logLine

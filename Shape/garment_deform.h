@@ -1,0 +1,748 @@
+#pragma once
+/* Pure platform-independent 0.6.0 garment-only deformation & pants-only tint math:
+   1. Omogatari-inspired localized pants mesh sculpting for GTA VI 1.0.2.1 0x4042 clothing blocks:
+      - Cleanly anchored waistband & upper hip seam (preserves natural anatomy)
+      - Low-slung rounded pouch droop below the glutes + radiating hip-to-pouch tension folds
+      - Distinct Messing types (HEAVY / BULKY / LOOSE) x 3 progressive stages (1..3)
+      - Distinct Wetting types (LEAK / FULL / DRENCH) with front/under-crotch droop & thigh cling
+      - Optional exact Blender-sculpted .obj vertex morph blending for a dedicated pants piece
+   2. Localized lower-rear/crotch gm_l01_* garment bone weights, self-calibrating pelvis basis,
+      and type-tuned weighted damped-spring motion during animations.
+   3. Pants-only RGB material darkening math (for 0x4d36f0 tiletint — never touches shirt, hair, or skin).
+   4. Zero global ped wetness, zero ReShade, zero body-fat/anatomy enlargement. */
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+#include "visual_link.h"
+
+namespace bngarment {
+
+// ============================================================================
+//  IPC Receiver (with expiry, actor guard, and one-shot commands)
+// ============================================================================
+struct Receiver {
+    BNFrame frame{};
+    uint64_t at = 0;
+
+    void accept(int result, const BNFrame& incoming, uint64_t now_ms) {
+        if (result > 0) {
+            frame = incoming;
+            at = now_ms;
+        } else if (result == 0 || (at && now_ms - at > 250)) {
+            frame = BNFrame{};
+            frame.who = -1;
+            at = 0;
+        }
+    }
+
+    float amount(int actor) const { return bn_effective_amount(&frame, actor); }
+    float wetAmount(int actor) const { return bn_effective_wet(&frame, actor); }
+    float intensity() const { return bn_effective_intensity(&frame); }
+    uint32_t messType() const { return frame.mess_type <= uint32_t(BN_MESS_LOOSE) ? frame.mess_type : uint32_t(BN_MESS_BULKY); }
+    uint32_t wetType() const { return frame.wet_type <= uint32_t(BN_WET_DRENCH) ? frame.wet_type : uint32_t(BN_WET_FULL); }
+    uint32_t messStage() const { return frame.mess_stage >= 3u ? 3u : frame.mess_stage == 2u ? 2u : 1u; }
+    uint32_t flags() const { return frame.flags; }
+    uint32_t diagSeq() const { return frame.diag_seq; }
+    uint32_t cmdSeq() const { return frame.cmd_seq; }
+    uint32_t cmdCode() const { return frame.cmd_code; }
+    bool active(int actor) const { return amount(actor) > 0.f || wetAmount(actor) > 0.f; }
+};
+
+// ============================================================================
+//  Part 1: GTA VI 0x4042 Quantized Garment Mesh Vertex Encoding & Sculpting
+// ============================================================================
+struct QuantBlock {
+    uint32_t count = 0;
+    uint32_t axis = 1;       // 0:[Z,Y,X], 1:[Z,X,Y] (typical clothing), 2:[X,Y,Z]
+    float origin[3] = {};    // +0x60
+    float step[3] = {};      // +0x70
+};
+
+inline constexpr int kLaneAxes[3][3] = {
+    {2, 1, 0},
+    {2, 0, 1},
+    {0, 1, 2},
+};
+
+inline constexpr double kLaneMax[3] = {16777215.0, 16777215.0, 65535.0};
+
+inline void unpack_lanes(uint64_t word, uint32_t& a, uint32_t& b, uint32_t& c) {
+    const uint32_t lo = static_cast<uint32_t>(word & 0xFFFFFFFFull);
+    const uint32_t hi = static_cast<uint32_t>(word >> 32);
+    a = lo >> 8;
+    b = ((hi & 0xFFFFu) << 8) | (lo & 0xFFu);
+    c = hi >> 16;
+}
+
+inline uint64_t pack_lanes(uint32_t a, uint32_t b, uint32_t c) {
+    const uint32_t lo = ((a & 0xFFFFFFu) << 8) | (b & 0xFFu);
+    const uint32_t hi = ((b >> 8) & 0xFFFFu) | ((c & 0xFFFFu) << 16);
+    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+}
+
+inline bool parse_header(const uint8_t hdr[0x80], QuantBlock& out) {
+    uint32_t magic = 0, sentinel = 0, axis = 0;
+    float w7c = 0.f;
+    std::memcpy(&magic, hdr + 0x00, 4);
+    std::memcpy(&sentinel, hdr + 0x5C, 4);
+    std::memcpy(&axis, hdr + 0x6C, 4);
+    std::memcpy(&w7c, hdr + 0x7C, 4);
+    if (magic != 0x4042u || sentinel != 0x200u || axis > 2u || w7c != 4.0f) return false;
+
+    uint32_t min_off = 0xFFFFFFFFu;
+    for (int s = 1; s < 23; ++s) {
+        uint32_t v = 0;
+        std::memcpy(&v, hdr + s * 4, 4);
+        const uint32_t off = (v >> 8) * 2u;
+        if (v && off > 0x80u && off < min_off) min_off = off;
+    }
+    if (min_off == 0xFFFFFFFFu || min_off <= 0x80u) return false;
+    const uint32_t n = (min_off - 0x80u) / 8u;
+    if (n < 64u || n >= 200000u) return false;
+
+    float base[3], step[3];
+    std::memcpy(base, hdr + 0x60, 12);
+    std::memcpy(step, hdr + 0x70, 12);
+    for (int k = 0; k < 3; ++k) {
+        if (!std::isfinite(base[k]) || !std::isfinite(step[k]) || !(step[k] > 0.f) ||
+            std::fabs(base[k]) > 5.f || step[k] > 1e-3f)
+            return false;
+    }
+    out.count = n;
+    out.axis = axis;
+    std::memcpy(out.origin, base, 12);
+    std::memcpy(out.step, step, 12);
+    return true;
+}
+
+inline void decode_vertex(const uint8_t hdr[0x80], uint64_t word, double xyz[3]) {
+    uint32_t axis = 1;
+    float base[3], step[3];
+    std::memcpy(&axis, hdr + 0x6C, 4);
+    std::memcpy(base, hdr + 0x60, 12);
+    std::memcpy(step, hdr + 0x70, 12);
+    if (axis > 2u) axis = 1u;
+    uint32_t q[3];
+    unpack_lanes(word, q[0], q[1], q[2]);
+    for (int l = 0; l < 3; ++l) {
+        xyz[kLaneAxes[axis][l]] = double(base[l]) + double(step[l]) * double(q[l]);
+    }
+}
+
+inline uint64_t encode_vertex(const uint8_t hdr[0x80], const double xyz[3], uint32_t& clamped) {
+    uint32_t axis = 1;
+    float base[3], step[3];
+    std::memcpy(&axis, hdr + 0x6C, 4);
+    std::memcpy(base, hdr + 0x60, 12);
+    std::memcpy(step, hdr + 0x70, 12);
+    if (axis > 2u) axis = 1u;
+    uint32_t q[3];
+    for (int l = 0; l < 3; ++l) {
+        const double v = xyz[kLaneAxes[axis][l]];
+        double t = step[l] > 0.f ? std::round((v - double(base[l])) / double(step[l])) : 0.0;
+        if (t < 0.0 || t > kLaneMax[l]) {
+            ++clamped;
+            t = t < 0.0 ? 0.0 : kLaneMax[l];
+        }
+        q[l] = static_cast<uint32_t>(t);
+    }
+    return pack_lanes(q[0], q[1], q[2]);
+}
+
+inline uint64_t fnv1a(uint64_t h, const void* data, size_t len) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
+    return h;
+}
+
+inline int classify_garment_box(const float lo[3], const float hi[3]) {
+    if (lo[2] < -1.25f || hi[2] > 1.05f || std::fabs(lo[0]) > 1.0f || std::fabs(hi[0]) > 1.0f ||
+        std::fabs(lo[1]) > 0.65f || std::fabs(hi[1]) > 0.65f)
+        return 0;
+    const float wx = hi[0] - lo[0];
+    if (wx > 0.05f && std::fabs(lo[0] + hi[0]) / wx > 0.35f) return 0;
+    const float top = hi[2], bot = lo[2];
+    if (top - bot < 0.20f || bot > 0.45f || top < -0.55f) return 0;
+    const bool upper = top > 0.25f;
+    const bool lower = bot < -0.22f && top > -0.15f;
+    if (upper && bot < -0.45f) return 4;
+    if (!upper && lower) return 3;
+    return 0;
+}
+
+inline double smoothstep(double e0, double e1, double x) {
+    if (e1 == e0) return x >= e1 ? 1.0 : 0.0;
+    double t = (x - e0) / (e1 - e0);
+    t = t < 0.0 ? 0.0 : t > 1.0 ? 1.0 : t;
+    return t * t * (3.0 - 2.0 * t);
+}
+
+struct MeshDeformStats {
+    uint32_t moved = 0;
+    uint32_t clamped = 0;
+    float max_disp = 0.f;
+    bool box_widened = false;
+    bool used_custom_morph = false;
+};
+
+struct SculptProfile {
+    double sag_z;         // peak downward pouch drop (-Z, metres)
+    double pouch_r;       // low-slung pouch extension BELOW glutes (+rear, metres)
+    double bridge_crown;  // extra center-midline crown over buttcrack so cleft vanishes completely
+    double fold_amp;      // radiating hip-to-pouch diagonal tension folds (metres)
+    double gather_x;      // upper-side hip fabric pulling inward toward heavy drop (metres)
+    double z_bot;         // lower Z boundary of pouch region
+    double z_peak;        // Z center of mass peak (kept BELOW anatomical glute peak)
+    double width_spread;  // lateral lobe spread multiplier
+    double asym_shift;    // subtle organic lateral asymmetry (metres)
+};
+
+inline SculptProfile profile_for_mess(uint32_t mess_type, uint32_t mess_stage) {
+    SculptProfile pr{};
+    switch (mess_type) {
+    case BN_MESS_HEAVY: // Heavy low-slung seat drop — cheeks completely bridged, deep crotch sag
+        pr = {0.095, 0.042, 0.022, 0.016, 0.020, -0.39, -0.25, 0.92, 0.012};
+        break;
+    case BN_MESS_LOOSE: // Low, wide pooling sag sinking deep between upper-rear & inner thighs
+        pr = {0.092, 0.038, 0.020, 0.014, 0.015, -0.45, -0.28, 1.12, -0.010};
+        break;
+    case BN_MESS_BULKY: // Full unified loaded sack — erases all cheek contours into one broad full rear
+    default:
+        pr = {0.086, 0.062, 0.028, 0.018, 0.018, -0.40, -0.23, 1.06, 0.015};
+        break;
+    }
+    const double stage_mul = mess_stage >= 3u ? 1.46 : mess_stage == 2u ? 1.24 : 1.0;
+    pr.sag_z *= stage_mul;
+    pr.pouch_r *= stage_mul;
+    pr.bridge_crown *= (1.0 + 0.55 * (stage_mul - 1.0));
+    pr.fold_amp *= (1.0 + 0.65 * (stage_mul - 1.0));
+    pr.gather_x *= (1.0 + 0.55 * (stage_mul - 1.0));
+    return pr;
+}
+
+// Detect which Y sign (+1 or -1) is the BACK of the pants by measuring the gluteal cleft concavity
+// (on real pants, the back has a deep center valley between two cheeks; the front fly is convex/flat).
+inline double detect_rear_sign(const std::vector<double>& P, double y_mid, double half_width, int rear_hint) {
+    if (rear_hint > 0) return 1.0;
+    if (rear_hint < 0) return -1.0;
+    const size_t n = P.size() / 3;
+    double pos_cheek = 0.0, pos_mid_sum = 0.0;
+    double neg_cheek = 0.0, neg_mid_sum = 0.0;
+    int pos_mid_n = 0, neg_mid_n = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double x = P[3 * i + 0], y = P[3 * i + 1], z = P[3 * i + 2];
+        if (z < -0.24 || z > -0.02) continue;
+        const double ax = std::fabs(x) / half_width;
+        const double dy = y - y_mid;
+        if (dy > 0.01) {
+            if (ax >= 0.22 && ax <= 0.72) pos_cheek = std::max(pos_cheek, dy);
+            if (ax <= 0.14) { pos_mid_sum += dy; ++pos_mid_n; }
+        } else if (dy < -0.01) {
+            const double ady = -dy;
+            if (ax >= 0.22 && ax <= 0.72) neg_cheek = std::max(neg_cheek, ady);
+            if (ax <= 0.14) { neg_mid_sum += ady; ++neg_mid_n; }
+        }
+    }
+    const double pos_cleft = pos_mid_n ? (pos_cheek - pos_mid_sum / double(pos_mid_n)) : 0.0;
+    const double neg_cleft = neg_mid_n ? (neg_cheek - neg_mid_sum / double(neg_mid_n)) : 0.0;
+    if (neg_cleft > pos_cleft + 0.006) return -1.0;
+    if (pos_cleft > neg_cleft + 0.006) return 1.0;
+    return neg_cheek > pos_cheek + 0.015 ? -1.0 : 1.0;
+}
+
+// 2-Pass Cheek-Hiding Envelope Bridge for GTA VI 0x4042 pants meshes:
+//   Pass 1: Scans the pants' own vertical cheek profile (glute peak & under-butt crease).
+//   Pass 2: Bridges completely across the vertical buttcrack AND hangs a smooth unified curtain
+//           straight down past the under-butt crease into a low-slung full pouch — hiding both
+//           buttcheeks while holding the upper cheek crests & waistband flat (zero skin clipping!).
+inline void sculpt_pants_vertices(const std::vector<double>& P,
+                                  float mess_amount, uint32_t mess_type, uint32_t mess_stage,
+                                  float wet_amount, uint32_t wet_type,
+                                  float intensity,
+                                  std::vector<double>& Q, MeshDeformStats& stats,
+                                  int rear_hint = 0) {
+    const size_t n = P.size() / 3;
+    Q = P;
+    stats = MeshDeformStats{};
+    const double inten = std::clamp(double(intensity), 0.0, 2.0);
+    const double m_scale = std::clamp(double(mess_amount), 0.0, 1.0) * inten;
+    const double w_scale = std::clamp(double(wet_amount), 0.0, 1.0) * inten;
+    if (n < 32 || (m_scale <= 1e-4 && w_scale <= 1e-4)) return;
+
+    double y_min = 1e9, y_max = -1e9, x_abs_max = 0.0;
+    int seat_count = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double x = P[3 * i + 0], y = P[3 * i + 1], z = P[3 * i + 2];
+        if (z >= -0.28 && z <= 0.04) {
+            y_min = std::min(y_min, y);
+            y_max = std::max(y_max, y);
+            x_abs_max = std::max(x_abs_max, std::fabs(x));
+            ++seat_count;
+        }
+    }
+    if (seat_count < 16 || !(y_max > y_min + 0.05) || !(x_abs_max > 0.08)) return;
+
+    const double y_mid = 0.5 * (y_min + y_max);
+    const double y_half = std::max(0.06, 0.5 * (y_max - y_min));
+    const double half_width = std::clamp(x_abs_max, 0.14, 0.28);
+    const double rear_sign = detect_rear_sign(P, y_mid, half_width, rear_hint);
+
+    const bool do_mess = m_scale > 1e-4 && mess_type != BN_MESS_NONE;
+    const bool do_wet = w_scale > 1e-4 && wet_type != BN_WET_NONE;
+    const SculptProfile mp = profile_for_mess(mess_type, mess_stage);
+
+    // ---- Pass 1: Measure actual cheek crest & slice-by-slice rear profile ----
+    constexpr int kSlices = 24;
+    constexpr double kSliceLo = -0.46, kSliceHi = 0.02;
+    double slice_cheek[kSlices] = {};
+    double glute_peak_r = y_half * 0.85;
+    double z_glute_peak = -0.11;
+    if (do_mess) {
+        for (size_t i = 0; i < n; ++i) {
+            const double x = P[3 * i + 0], y = P[3 * i + 1], z = P[3 * i + 2];
+            if (z < kSliceLo || z > kSliceHi) continue;
+            const double r = (y - y_mid) * rear_sign;
+            if (r <= 0.0) continue;
+            const double ax = std::fabs(x) / half_width;
+            if (ax > 0.86) continue;
+            int bin = int((z - kSliceLo) / (kSliceHi - kSliceLo) * double(kSlices));
+            bin = std::clamp(bin, 0, kSlices - 1);
+            if (r > slice_cheek[bin]) slice_cheek[bin] = r;
+            if (z >= -0.22 && z <= -0.02 && r > glute_peak_r) {
+                glute_peak_r = r;
+                z_glute_peak = z;
+            }
+        }
+        // Fill any empty slice cleanly from neighbors
+        for (int k = 1; k < kSlices; ++k)
+            if (slice_cheek[k] <= 0.0) slice_cheek[k] = slice_cheek[k - 1];
+        for (int k = kSlices - 2; k >= 0; --k)
+            if (slice_cheek[k] <= 0.0) slice_cheek[k] = slice_cheek[k + 1];
+    }
+
+    auto sample_cheek_env = [&](double z) -> double {
+        const double f = (z - kSliceLo) / (kSliceHi - kSliceLo) * double(kSlices - 1);
+        const int i0 = std::clamp(int(std::floor(f)), 0, kSlices - 1);
+        const int i1 = std::min(kSlices - 1, i0 + 1);
+        const double t = std::clamp(f - double(i0), 0.0, 1.0);
+        return slice_cheek[i0] * (1.0 - t) + slice_cheek[i1] * t;
+    };
+
+    const double hide_w = std::clamp(double(mess_amount) * std::min(1.35, inten), 0.0, 1.0);
+
+    // ---- Pass 2: Hide Buttcheeks (Erase Cleft + Erase Under-Butt Crease) & Drop Heavy Pouch ----
+    for (size_t i = 0; i < n; ++i) {
+        const double x = P[3 * i + 0];
+        const double y = P[3 * i + 1];
+        const double z = P[3 * i + 2];
+        if (z > 0.04 || z < -0.74) continue;
+
+        double dx = 0.0, dr = 0.0, dz = 0.0;
+        const double r = (y - y_mid) * rear_sign; // +r = BACK, -r = FRONT
+        const double r_norm = r / y_half;         // -1 front fly .. +1 rear seat
+
+        // ---- A. Cheek-Hiding Unified Full-Seat & Low-Slung Pouch Deformation ----
+        if (do_mess && z <= 0.02 && z >= mp.z_bot - 0.05) {
+            const double waist_anchor = 1.0 - smoothstep(-0.055, 0.005, z);
+            const double ax = std::fabs(x) / half_width;
+            const double wx_curtain = 1.0 - smoothstep(0.68 * mp.width_spread, 0.96, ax);
+            const double wx_pouch = 1.0 - smoothstep(0.10 * mp.width_spread, 0.78 * mp.width_spread, ax);
+
+            // 1. CHEEK-HIDING CURTAIN SURFACE (erases both vertical buttcrack & horizontal under-butt crease!)
+            //    - Above z_glute_peak: bridges across the center cleft flush with the cheek peaks (upper cheeks stay flat!)
+            //    - Below z_glute_peak: holds the rear envelope OUT instead of tucking under the cheeks,
+            //      then gently swells into a single smooth low-slung pouch centered at mp.z_peak!
+            if (r_norm > -0.22) {
+                const double local_cheek = std::max(y_half * 0.45, sample_cheek_env(z));
+                const double below_glute = 1.0 - smoothstep(z_glute_peak - 0.06, z_glute_peak + 0.03, z);
+                const double low_taper = smoothstep(mp.z_bot - 0.03, mp.z_peak - 0.02, z);
+                const double pouch_bell = smoothstep(mp.z_bot - 0.02, mp.z_peak, z) *
+                                          (1.0 - smoothstep(z_glute_peak - 0.04, z_glute_peak + 0.04, z));
+
+                // Target vertical rear envelope: stays flat at upper cheeks, hangs straight down past under-butt fold!
+                const double held_curtain = local_cheek * (1.0 - below_glute * low_taper)
+                                          + glute_peak_r * (below_glute * low_taper);
+                const double center_crown = (mp.bridge_crown * m_scale) * (1.0 - smoothstep(0.0, 0.46, ax)) * waist_anchor * low_taper;
+                const double low_fullness = (mp.pouch_r * m_scale) * pouch_bell * (1.0 - smoothstep(0.14, 0.84, ax));
+                const double env_r = held_curtain + center_crown + low_fullness;
+
+                // Single broad dome across X (highest at x = 0 midline — ZERO two-cheek separation!)
+                const double arch_t = std::clamp(ax / 0.94, 0.0, 1.0);
+                const double arch_x = std::pow(std::cos(arch_t * 1.57079632679), 0.72);
+                const double target_r = env_r * arch_x;
+
+                // Pull inward-tucked buttcrack & under-butt crease vertices OUTWARD to meet the unified curtain.
+                // Never pulls inward (dr >= 0 here), so underlying skin can NEVER clip through!
+                if (target_r > r) {
+                    const double rear_gate = smoothstep(-0.20, 0.18, r_norm);
+                    const double bridge_w = hide_w * waist_anchor * rear_gate * wx_curtain *
+                                            smoothstep(mp.z_bot - 0.04, mp.z_bot + 0.06, z);
+                    dr += bridge_w * (target_r - r);
+                }
+            }
+
+            // 2. Heavy gravity droop (-Z): drags the bridged center seat & under-crotch deeply down between thighs!
+            const double wy_rear = smoothstep(-0.32, 0.28, r_norm);
+            const double wy_crotch = smoothstep(-0.58, 0.12, r_norm);
+            const double wz_crotch = smoothstep(mp.z_bot, mp.z_peak - 0.02, z) * waist_anchor;
+            const double wz_low = smoothstep(mp.z_bot, mp.z_peak, z) * (1.0 - smoothstep(z_glute_peak - 0.02, 0.01, z));
+            const double x_shift = x - mp.asym_shift;
+            const double asym = 1.0 + 0.18 * std::sin(x_shift * 20.0 + 0.5) * std::cos((z - mp.z_peak) * 18.0);
+
+            const double sag_w = 0.85 * wz_crotch * wy_crotch * wx_pouch + 0.45 * wz_low * wy_rear * wx_curtain;
+            dz -= (mp.sag_z * m_scale) * std::min(1.25, sag_w) * std::clamp(asym, 0.78, 1.26);
+
+            // Extra inner-thigh / under-crotch pooling so the loaded sack fills the gap between upper thighs
+            const double inner_gap = 1.0 - smoothstep(0.06, 0.50, ax);
+            if (mess_type == BN_MESS_LOOSE) {
+                dz -= (0.032 * m_scale) * wz_low * wy_crotch * inner_gap;
+                dr += (0.016 * m_scale) * wz_low * wy_rear * inner_gap;
+            } else {
+                dz -= (0.016 * m_scale) * wz_low * wy_crotch * inner_gap;
+            }
+
+            // 3. Radiating diagonal tension folds pulling from outer hips into the heavy low pouch
+            const double fold_band = smoothstep(mp.z_bot + 0.04, -0.18, z) * (1.0 - smoothstep(-0.02, 0.02, z))
+                                   * smoothstep(0.04, 0.48, r_norm)
+                                   * smoothstep(0.16, 0.36, ax) * (1.0 - smoothstep(0.76, 0.96, ax));
+            const double diag_coord = std::fabs(x) * 0.72 + (z - mp.z_peak) * 0.69;
+            const double fold_wave = std::sin(diag_coord * 86.0) * 0.65 + std::sin(diag_coord * 165.0 + 1.1) * 0.35;
+            dr += (mp.fold_amp * m_scale) * fold_band * fold_wave;
+            dz += 0.35 * (mp.fold_amp * m_scale) * fold_band * std::cos(diag_coord * 86.0);
+
+            // 4. Upper-hip inward fabric gather (pulls sides slightly inward so silhouette reads sagging, not wide hips!)
+            const double side_sign = x >= 0.0 ? 1.0 : -1.0;
+            const double wz_tension = smoothstep(-0.28, -0.10, z) * (1.0 - smoothstep(-0.02, 0.02, z));
+            const double side_band = smoothstep(0.24, 0.56, ax) * (1.0 - smoothstep(0.78, 0.98, ax));
+            dx -= side_sign * (mp.gather_x * m_scale) * wz_tension * wy_rear * side_band;
+        }
+
+        // ---- B. Wetting 3D Fabric Cling & Crotch Droop (front crotch + inner/front thighs) ----
+        if (do_wet) {
+            const double w_z_bot  = wet_type == BN_WET_DRENCH ? -0.72 : wet_type == BN_WET_FULL ? -0.54 : -0.34;
+            const double w_sag    = wet_type == BN_WET_DRENCH ? 0.082 : wet_type == BN_WET_FULL ? 0.056 : 0.032;
+            const double w_cling  = wet_type == BN_WET_DRENCH ? 0.038 : wet_type == BN_WET_FULL ? 0.026 : 0.015;
+            const double w_crease = wet_type == BN_WET_DRENCH ? 0.018 : wet_type == BN_WET_FULL ? 0.013 : 0.008;
+
+            if (z <= 0.02 && z >= w_z_bot) {
+                const double ax = std::fabs(x) / half_width;
+                const double wz_wcrotch = smoothstep(-0.34, -0.15, z) * (1.0 - smoothstep(-0.04, 0.01, z));
+                const double wx_wcrotch = 1.0 - smoothstep(0.08, 0.62, ax);
+                const double wy_wcrotch = 1.0 - smoothstep(0.18, 0.78, r_norm);
+                dz -= (w_sag * w_scale) * wz_wcrotch * wx_wcrotch * wy_wcrotch;
+
+                const double wz_leg = smoothstep(w_z_bot, w_z_bot + 0.14, z) * (1.0 - smoothstep(-0.03, 0.02, z));
+                const double wy_front_inner = 1.0 - smoothstep(-0.08, 0.62, r_norm);
+                const double wx_inner = 1.0 - smoothstep(0.10, 0.84, ax);
+                const double wet_w = wz_leg * wy_front_inner * wx_inner;
+                if (r_norm < 0.0) {
+                    dr += (w_cling * w_scale) * wet_w * smoothstep(0.0, 0.55, -r_norm);
+                }
+                const double v_ripple = std::sin(x * 78.0 + z * 22.0) * 0.6 + std::cos(x * 135.0 - z * 16.0) * 0.4;
+                dr += (w_crease * w_scale) * wet_w * v_ripple;
+                dz -= (0.022 * w_scale) * wet_w * (wet_type == BN_WET_DRENCH ? 1.0 : wet_type == BN_WET_FULL ? 0.72 : 0.45);
+            }
+        }
+
+        const double dy = dr * rear_sign;
+        const double disp = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (!std::isfinite(disp) || disp <= 1e-6) continue;
+
+        Q[3 * i + 0] = x + dx;
+        Q[3 * i + 1] = y + dy;
+        Q[3 * i + 2] = z + dz;
+        ++stats.moved;
+        if (float(disp) > stats.max_disp) stats.max_disp = float(disp);
+    }
+}
+
+// Blend a custom Blender-sculpted vertex array (exact same vertex count as orig_words) smoothly onto P.
+inline bool apply_custom_morph(const std::vector<double>& P, const std::vector<double>& target_xyz,
+                               float amount, float intensity,
+                               std::vector<double>& Q, MeshDeformStats& stats) {
+    const size_t n = P.size() / 3;
+    if (n < 32 || target_xyz.size() != P.size()) return false;
+    const double w = std::clamp(double(amount), 0.0, 1.0) * std::clamp(double(intensity), 0.0, 2.0);
+    Q = P;
+    stats = MeshDeformStats{};
+    if (w <= 1e-4) return false;
+    for (size_t i = 0; i < n; ++i) {
+        const double dx = (target_xyz[3 * i + 0] - P[3 * i + 0]) * w;
+        const double dy = (target_xyz[3 * i + 1] - P[3 * i + 1]) * w;
+        const double dz = (target_xyz[3 * i + 2] - P[3 * i + 2]) * w;
+        const double disp = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (!std::isfinite(disp) || disp <= 1e-6) continue;
+        Q[3 * i + 0] = P[3 * i + 0] + dx;
+        Q[3 * i + 1] = P[3 * i + 1] + dy;
+        Q[3 * i + 2] = P[3 * i + 2] + dz;
+        ++stats.moved;
+        if (float(disp) > stats.max_disp) stats.max_disp = float(disp);
+    }
+    stats.used_custom_morph = stats.moved > 0;
+    return stats.used_custom_morph;
+}
+
+inline bool build_mesh_words(const uint8_t orig_hdr[0x80], const std::vector<uint64_t>& orig_words,
+                             float mess_amount, uint32_t mess_type, uint32_t mess_stage,
+                             float wet_amount, uint32_t wet_type,
+                             float intensity, bool may_widen,
+                             std::vector<uint64_t>& out_words, uint8_t out_hdr[0x80],
+                             MeshDeformStats& stats,
+                             const std::vector<double>* custom_morph_xyz = nullptr,
+                             int rear_hint = 0) {
+    std::memcpy(out_hdr, orig_hdr, 0x80);
+    const size_t n = orig_words.size();
+    std::vector<double> P(n * 3), Q;
+    for (size_t i = 0; i < n; ++i) decode_vertex(orig_hdr, orig_words[i], &P[3 * i]);
+
+    const bool use_morph = custom_morph_xyz && custom_morph_xyz->size() == P.size() &&
+                           mess_amount > 0.f && mess_type != BN_MESS_NONE;
+    if (use_morph) {
+        apply_custom_morph(P, *custom_morph_xyz, mess_amount, intensity, Q, stats);
+    } else {
+        sculpt_pants_vertices(P, mess_amount, mess_type, mess_stage, wet_amount, wet_type, intensity, Q, stats, rear_hint);
+    }
+    out_words = orig_words;
+    if (!stats.moved) return false;
+
+    uint32_t axis = 1;
+    float base[3], step[3];
+    std::memcpy(&axis, orig_hdr + 0x6C, 4);
+    std::memcpy(base, orig_hdr + 0x60, 12);
+    std::memcpy(step, orig_hdr + 0x70, 12);
+    if (axis > 2u) axis = 1u;
+
+    double need_lo[3], need_hi[3];
+    for (int l = 0; l < 3; ++l) {
+        need_lo[l] = double(base[l]);
+        need_hi[l] = double(base[l]) + double(step[l]) * kLaneMax[l];
+    }
+    bool out_of_box = false;
+    for (size_t i = 0; i < n; ++i) {
+        for (int l = 0; l < 3; ++l) {
+            const double val = Q[3 * i + kLaneAxes[axis][l]];
+            if (val < need_lo[l] || val > need_hi[l]) {
+                out_of_box = true;
+                need_lo[l] = std::min(need_lo[l], val);
+                need_hi[l] = std::max(need_hi[l], val);
+            }
+        }
+    }
+    if (out_of_box && may_widen) {
+        for (int l = 0; l < 3; ++l) {
+            const double old_hi = double(base[l]) + double(step[l]) * kLaneMax[l];
+            const double lo = need_lo[l] < double(base[l]) ? need_lo[l] - 0.005 : double(base[l]);
+            const double hi = need_hi[l] > old_hi ? need_hi[l] + 0.005 : old_hi;
+            const float nb = float(lo);
+            const float ns = float((hi - lo) / kLaneMax[l]);
+            std::memcpy(out_hdr + 0x60 + 4 * l, &nb, 4);
+            std::memcpy(out_hdr + 0x70 + 4 * l, &ns, 4);
+        }
+        stats.box_widened = std::memcmp(out_hdr, orig_hdr, 0x80) != 0;
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        const double* q = &Q[3 * i];
+        const double* p = &P[3 * i];
+        if (!stats.box_widened && q[0] == p[0] && q[1] == p[1] && q[2] == p[2]) continue;
+        out_words[i] = encode_vertex(out_hdr, q, stats.clamped);
+    }
+    return true;
+}
+
+// ============================================================================
+//  Part 2: Pants-Only RGB Material Darkening Math (for 0x4d36f0 tiletint)
+//  Applies ONLY to the equipped pants piece — never touches shirt, hair, or skin.
+// ============================================================================
+inline uint32_t compute_pants_tint_rgb(uint32_t orig_rgb,
+                                       float wet_amount, uint32_t wet_type,
+                                       float mess_amount, uint32_t mess_type, uint32_t mess_stage,
+                                       float intensity) {
+    double r = double((orig_rgb >> 16) & 0xFFu);
+    double g = double((orig_rgb >> 8) & 0xFFu);
+    double b = double(orig_rgb & 0xFFu);
+    const double inten = std::clamp(double(intensity), 0.25, 1.6);
+
+    if (wet_amount > 0.f && wet_type != BN_WET_NONE) {
+        const double w = std::clamp(double(wet_amount), 0.0, 1.0);
+        const double base_dark = wet_type == BN_WET_DRENCH ? 0.58 : wet_type == BN_WET_FULL ? 0.42 : 0.24;
+        const double dark = std::min(0.66, base_dark * w * std::min(1.25, inten));
+        // Soaked pants darken unmistakably with a subtle warm-damp contrast (never touches shirt/skin).
+        r *= (1.0 - dark * 0.96);
+        g *= (1.0 - dark * 1.00);
+        b *= (1.0 - dark * 1.12);
+    }
+    if (mess_amount > 0.f && mess_type != BN_MESS_NONE) {
+        const double m = std::clamp(double(mess_amount), 0.0, 1.0);
+        const double st = mess_stage >= 3u ? 1.30 : mess_stage == 2u ? 1.16 : 1.0;
+        const double base_m = mess_type == BN_MESS_LOOSE ? 0.28 : mess_type == BN_MESS_BULKY ? 0.22 : 0.17;
+        const double dark = std::min(0.42, base_m * m * st);
+        // Subtle earthy darkening on pants fabric only.
+        r *= (1.0 - dark * 0.86);
+        g *= (1.0 - dark * 1.02);
+        b *= (1.0 - dark * 1.20);
+    }
+    const auto clamp8 = [](double v) -> uint32_t {
+        const int x = int(std::lround(v));
+        return uint32_t(x < 0 ? 0 : x > 255 ? 255 : x);
+    };
+    return (clamp8(r) << 16) | (clamp8(g) << 8) | clamp8(b);
+}
+
+// ============================================================================
+//  Part 3: Localized gm_l01_* Garment Bone Deformation & Type-Tuned Spring
+// ============================================================================
+struct GarmentBoneSpec {
+    const char* name;
+    float sag_down;
+    float bulge_back;
+    float asym_right;
+    float spring_w;
+    float scale_add;
+    float wet_sag;
+};
+
+// Cheek-hiding garment bone profile:
+//   - pelvis_lb / pelvis_rb (left & right cheeks): ZERO rear inflation or scale bloat; pull INWARD & DOWN to merge cheeks!
+//   - pelvis_cb (vertical buttcrack): bridges OUTWARD & DOWN to flatten the cleft between cheeks!
+//   - pelvis_cm (under-crotch center): drops heavily DOWN into a low-slung weighted pouch!
+//   - thighbutt_cb (under-butt crease): pulls INWARD, OUTWARD & DOWN to erase the under-cheek fold!
+inline constexpr GarmentBoneSpec kPantsBones[] = {
+    {"gm_l01_c_pelvis_cm",    1.60f, 0.72f,  0.04f, 1.00f, 0.06f, 1.00f},
+    {"gm_l01_c_pelvis_cb",    1.15f, 0.96f,  0.06f, 0.95f, 0.04f, 0.30f},
+    {"gm_l01_c_pelvis_lb",    0.55f, 0.00f,  0.55f, 0.45f, 0.00f, 0.08f},
+    {"gm_l01_c_pelvis_rb",    0.55f, 0.00f, -0.55f, 0.45f, 0.00f, 0.08f},
+    {"gm_l01_l_thighbutt_cb", 1.25f, 1.08f,  0.42f, 0.96f, 0.05f, 0.40f},
+    {"gm_l01_r_thighbutt_cb", 1.25f, 1.08f, -0.42f, 0.96f, 0.05f, 0.40f},
+    {"gm_l01_l_thigh01_cb",   0.65f, 0.56f,  0.22f, 0.55f, 0.00f, 0.30f},
+    {"gm_l01_r_thigh01_cb",   0.65f, 0.56f, -0.22f, 0.55f, 0.00f, 0.30f},
+    {"gm_l01_l_thigh01_i",    0.72f, 0.36f,  0.25f, 0.55f, 0.00f, 0.85f},
+    {"gm_l01_r_thigh01_i",    0.72f, 0.36f, -0.25f, 0.55f, 0.00f, 0.85f},
+};
+inline constexpr int kPantsBoneCount = int(sizeof(kPantsBones) / sizeof(kPantsBones[0]));
+
+struct PouchSpring {
+    float x[3] = {};
+    float v[3] = {};
+    bool init = false;
+
+    void reset() {
+        x[0] = x[1] = x[2] = 0.f;
+        v[0] = v[1] = v[2] = 0.f;
+        init = false;
+    }
+
+    void step(const float pt[3], double dt, float strength, uint32_t mess_type, float out_off[3]) {
+        out_off[0] = out_off[1] = out_off[2] = 0.f;
+        if (!std::isfinite(pt[0] + pt[1] + pt[2]) || strength <= 0.f) {
+            reset();
+            return;
+        }
+        const bool fresh = !init || dt <= 0.0 || dt > 0.25;
+        const float dx = x[0] - pt[0], dy = x[1] - pt[1], dz = x[2] - pt[2];
+        if (fresh || dx * dx + dy * dy + dz * dz > 0.14f) {
+            x[0] = pt[0]; x[1] = pt[1]; x[2] = pt[2];
+            v[0] = v[1] = v[2] = 0.f;
+            init = true;
+            return;
+        }
+        if (dt >= 0.002) {
+            const double clamped_dt = std::min(dt, 1.0 / 30.0);
+            const float hz = mess_type == BN_MESS_LOOSE ? 2.0f : mess_type == BN_MESS_HEAVY ? 2.2f : 2.6f;
+            const float zeta = mess_type == BN_MESS_LOOSE ? 0.24f : mess_type == BN_MESS_HEAVY ? 0.28f : 0.32f;
+            const float w = 6.2831853f * hz;
+            const float k = w * w;
+            const float c = 2.f * zeta * w;
+            const int steps = std::max(1, int(std::ceil(clamped_dt * 240.0)));
+            const float h = float(clamped_dt / steps);
+            for (int s = 0; s < steps; ++s) {
+                for (int a = 0; a < 3; ++a) {
+                    v[a] += (-k * (x[a] - pt[a]) - c * v[a]) * h;
+                    x[a] += v[a] * h;
+                }
+            }
+        }
+        float off[3] = {(x[0] - pt[0]) * strength, (x[1] - pt[1]) * strength, (x[2] - pt[2]) * strength};
+        const float len = std::sqrt(off[0] * off[0] + off[1] * off[1] + off[2] * off[2]);
+        if (!std::isfinite(len)) { reset(); return; }
+        constexpr float kMaxLag = 0.048f;
+        if (len > kMaxLag) {
+            const float s = kMaxLag / len;
+            off[0] *= s; off[1] *= s; off[2] *= s;
+        }
+        out_off[0] = off[0]; out_off[1] = off[1]; out_off[2] = off[2];
+    }
+};
+
+inline bool normalize3(float v[3]) {
+    const float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (!std::isfinite(l) || l < 1e-5f) return false;
+    v[0] /= l; v[1] /= l; v[2] /= l;
+    return true;
+}
+
+inline void compute_pelvis_basis(const float l_thigh[3], const float r_thigh[3],
+                                 const float pelvis[3], const float spine0[3],
+                                 bool has_fb, const float gm_cb[3], const float gm_cf[3],
+                                 float right_out[3], float back_out[3], float down_out[3]) {
+    float up[3] = {spine0[0] - pelvis[0], spine0[1] - pelvis[1], spine0[2] - pelvis[2]};
+    if (!normalize3(up)) { up[0] = 0.f; up[1] = 0.f; up[2] = 1.f; }
+    down_out[0] = -up[0]; down_out[1] = -up[1]; down_out[2] = -up[2];
+
+    float rt[3] = {r_thigh[0] - l_thigh[0], r_thigh[1] - l_thigh[1], r_thigh[2] - l_thigh[2]};
+    const float d_ru = rt[0] * up[0] + rt[1] * up[1] + rt[2] * up[2];
+    for (int a = 0; a < 3; ++a) rt[a] -= up[a] * d_ru;
+    if (!normalize3(rt)) { rt[0] = 1.f; rt[1] = 0.f; rt[2] = 0.f; }
+    right_out[0] = rt[0]; right_out[1] = rt[1]; right_out[2] = rt[2];
+
+    float bk[3] = {0.f, 1.f, 0.f};
+    bool ok = false;
+    if (has_fb) {
+        bk[0] = gm_cb[0] - gm_cf[0];
+        bk[1] = gm_cb[1] - gm_cf[1];
+        bk[2] = gm_cb[2] - gm_cf[2];
+        const float d_bu = bk[0] * up[0] + bk[1] * up[1] + bk[2] * up[2];
+        for (int a = 0; a < 3; ++a) bk[a] -= up[a] * d_bu;
+        ok = normalize3(bk);
+    }
+    if (!ok) {
+        bk[0] = up[1] * rt[2] - up[2] * rt[1];
+        bk[1] = up[2] * rt[0] - up[0] * rt[2];
+        bk[2] = up[0] * rt[1] - up[1] * rt[0];
+        if (!normalize3(bk)) { bk[0] = 0.f; bk[1] = 1.f; bk[2] = 0.f; }
+    }
+    back_out[0] = bk[0]; back_out[1] = bk[1]; back_out[2] = bk[2];
+}
+
+inline void bone_displacement(int idx, float mess_amount, uint32_t mess_type, uint32_t mess_stage,
+                              float wet_amount, uint32_t wet_type, float intensity,
+                              const float right[3], const float back[3], const float down[3],
+                              const float spring_off[3],
+                              float out_obj_offset[3], float& out_scale) {
+    const GarmentBoneSpec& sp = kPantsBones[idx];
+    const float inten = bn_clampf(intensity, 0.f, 2.0f);
+    const float stage_mul = mess_stage >= 3u ? 1.42f : mess_stage == 2u ? 1.24f : 1.0f;
+    const float ms = (mess_type != BN_MESS_NONE ? bn_clampf(mess_amount, 0.f, 1.f) : 0.f) * inten * stage_mul;
+    const float ws = (wet_type != BN_WET_NONE ? bn_clampf(wet_amount, 0.f, 1.f) : 0.f) * inten;
+
+    float sag_base = 0.062f, bck_base = 0.044f, scale_mul = 1.0f;
+    if (mess_type == BN_MESS_HEAVY) { sag_base = 0.072f; bck_base = 0.038f; scale_mul = 0.85f; }
+    else if (mess_type == BN_MESS_BULKY) { sag_base = 0.064f; bck_base = 0.052f; scale_mul = 1.15f; }
+    else if (mess_type == BN_MESS_LOOSE) { sag_base = 0.070f; bck_base = 0.036f; scale_mul = 0.85f; }
+
+    const float wet_droop = (wet_type == BN_WET_DRENCH ? 0.038f : wet_type == BN_WET_FULL ? 0.026f : 0.014f) * sp.wet_sag * ws;
+    const float sag = sag_base * sp.sag_down * ms + wet_droop;
+    const float bck = bck_base * sp.bulge_back * ms;
+    const float lat = 0.026f * sp.asym_right * ms;
+    for (int a = 0; a < 3; ++a) {
+        out_obj_offset[a] = sag * down[a] + bck * back[a] + lat * right[a]
+                          + spring_off[a] * sp.spring_w;
+    }
+    out_scale = 1.f + std::min(0.14f, sp.scale_add * scale_mul * ms);
+}
+
+} // namespace bngarment

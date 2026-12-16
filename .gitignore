@@ -1,0 +1,24 @@
+# Compiled binaries & release archives (built automatically by GitHub Actions CI & scripts/build.sh)
+*.asi
+*.dll
+*.exe
+*.lib
+*.exp
+*.pdb
+*.o
+*.obj
+*.zip
+dist/
+build/
+
+# Runtime player save state & user Blender exports
+*.state
+*.state.tmp
+mods/BathroomNeeds/pants_export_*.obj
+mods/BathroomNeeds/pants_morph_*.obj
+
+# Python & OS junk
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

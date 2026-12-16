@@ -1,0 +1,88 @@
+Bathroom Needs 0.6.0
+
+The main story-mode plugin uses the public ViceHook interface and adds a menu
+page when Kerosene is present. No game assets, ReShade binaries, or loaders
+are bundled.
+
+ViceHook SDK
+Ethan Aldrich, MIT. C declarations for the shared plugin exports were adapted
+for this build. See source/vendor/ViceHook-LICENSE.txt.
+https://github.com/0x000NULL/vicehook
+https://github.com/ACDevkit/Kerosene/tree/main/sdk/vicehook
+
+Kerosene & Kerosene Addon API
+ACDevkit and Kerosene contributors, including NaVAWU and Kyuhl, MIT.
+The addon header is included unchanged in source/vendor/kerosene_addon.h.
+See source/vendor/Kerosene-LICENSE.txt and Shape/Kerosene-LICENSE.txt.
+https://github.com/ACDevkit/Kerosene
+https://kerosene.gg/research/peds/body-shape/
+https://kerosene.gg/research/modding/addons/
+
+Optional Kerosene 0.6.0 Garment Deformation Build (0.12.1-alpha+bn6)
+ACDevkit and Kerosene contributors, MIT. Unofficial rebuild at commit
+ed2c0613067c97b11d9ae04e0d80580c20121819 adding localized pants 0x4042 vertex
+deformation and localized gm_l01_* garment bone/spring deformation via local
+IPC without modifying body-fat controls or skin anatomy. See Shape/shape.patch,
+Shape/garment_deform.h, Shape/garment_runtime.h, Shape/rebuild.py, and
+Shape/THIRD-PARTY.txt.
+
+Garment Mesh & Garment Bone Research
+Modmee Character Editor (Modmee, GPL-3.0-or-later) and foundational research
+by KLVS and Z-ROX: the 1.0.2.1 CPed appearance chain (CPed +0x28 -> +0x150 ->
++0x30), 0x4042 garment block discovery, and gm_l01_* garment bone pose hook
+techniques documented in clothmesh.inc and fit.inc. All implementation code
+in Shape/garment_deform.h and Shape/garment_runtime.h is written from scratch
+for Bathroom Needs 0.6.0.
+https://github.com/Modmee/modmee-character-editor
+
+OpenRAGE
+ragetools / OpenRAGE contributors: RDNA2 8-byte quantized vertex stream lane
+decoding/encoding reference (or-io streams.rs / geometry_encode.rs) and merged
+GTA VI 1.0.2.1 native signature research (natives-gta6-merged.json).
+https://github.com/ragetools/openrage
+
+GTA VI NativeDB
+ScriptHook VI contributors, CC BY 4.0. Selected identifiers and signatures for
+Xbox Series 1.0.2.1 were checked against ViceHook natives.h and OpenRAGE tables.
+https://github.com/modpapi/scripthook-vi
+https://projects.ethanaldrich.net/vicehook/natives.html
+https://kerosene.gg/research/peds/jason-and-lucia/
+https://creativecommons.org/licenses/by/4.0/
+
+GTA VI Landmarks Data
+gtadb.org and contributors, CC BY 4.0, via Kerosene. Three public restroom
+points (L1874, L1862 and L3907) were selected and reformatted as approximate
+navigation hints in source/needs.c. These points do not enable visits.
+https://map.gtadb.org
+https://github.com/ACDevkit/Kerosene/blob/main/data/locations.txt
+https://creativecommons.org/licenses/by/4.0/
+
+GTA 6 hash database
+NotHGM and contributors, MIT. Source tables under data/save include
+stat_qualifiers.tsv, stat_bases.tsv and stat_owners.tsv. See source/vendor
+for GTA6-hash-database-LICENSE.txt and Hash-sources.md.
+https://github.com/NotHGM/gta6-hash-database
+https://savegarage.dev
+
+GTA VI data dumps
+DurtyFree and contributors. Selected model names from DrawableList.ini and
+FragmentList.ini were converted to 64-bit model keys. No meshes or textures
+from the game are included.
+https://github.com/DurtyFree/gta-vi-data-dumps
+
+Kerosene research and scenario IDs
+Four standing scenario IDs selected from ACDevkit/Kerosene animations_data.inc.
+The installed game supplies the animations.
+https://kerosene.gg/research/player/stats/
+https://kerosene.gg/research/peds/animations-and-scenarios/
+
+Sound effects
+The two accident sounds were generated with original synthesis code in
+source/foley.py using NumPy and SciPy. No recorded samples were used.
+
+Synthetic dialogue
+Original English lines rendered with Kokoro-82M by hexgrad, Apache 2.0 model
+weights, via thewh1teagle/kokoro-onnx. No game dialogue, actor recordings,
+cloned actors, or speech models are included.
+https://huggingface.co/hexgrad/Kokoro-82M
+https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.1

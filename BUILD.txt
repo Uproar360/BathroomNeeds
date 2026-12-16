@@ -1,0 +1,57 @@
+Building Bathroom Needs 0.6.0
+
+Already ready to play:
+  mods/BathroomNeeds.asi   (Windows x64 ViceHook plugin + Kerosene addon)
+  Shape/Kerosene.asi       (optional 0.12.1-alpha+bn6 garment deformation build)
+
+Only follow the commands below if you want to tweak the code or verify the
+build yourself. Run everything from the folder containing this file.
+
+1. Build mods/BathroomNeeds.asi (Windows or Linux cross-compile via Zig 0.14.1)
+-------------------------------------------------------------------------------
+
+  mkdir -p build
+  zig dlltool -m i386:x86-64 -d source/ViceHook.def -l build/ViceHook.lib
+  zig cc -std=c11 -target x86_64-windows-gnu -shared -Wall -Wextra -Werror -O2 -s \
+    -o build/BathroomNeeds.dll \
+    source/needs.c source/state.c source/plugin.c source/windows.c \
+    source/hud.c source/tracking.c source/clothing.c source/reactions.c \
+    build/ViceHook.lib -lwinmm
+  cp build/BathroomNeeds.dll mods/BathroomNeeds.asi
+
+Keep only BathroomNeeds.asi inside your live mods folder (leave .dll/.lib out).
+
+2. Rebuild Shape/Kerosene.asi (optional Kerosene 0.12.1-alpha+bn6 companion)
+----------------------------------------------------------------------------
+
+Uses a clean checkout of ACDevkit/Kerosene at commit:
+  ed2c0613067c97b11d9ae04e0d80580c20121819 (0.12.1-alpha)
+
+With Zig 0.14.1 (set ZIG=/path/to/zig if not on PATH) and Python 3:
+
+  python3 Shape/rebuild.py /path/to/Kerosene /path/to/new_build_dir
+
+3. Re-generate procedural wet & mess foley audio (pure Python stdlib, zero deps)
+--------------------------------------------------------------------------------
+
+  python3 source/foley.py
+
+Creates all 14 WAV clips in mods/BathroomNeeds/voices/ (heavy, bulky, loose
+messing + leak, full, drench wetting + accident1/2 fallbacks).
+
+4. Run the offline test suite on Linux
+--------------------------------------
+
+  gcc -std=c11 -Wall -Wextra -Werror -O2 \
+    tests/test_needs.c source/needs.c source/state.c -lm -o /tmp/test_needs
+  /tmp/test_needs
+
+  gcc -std=c11 -Wall -Wextra -Werror -O2 \
+    tests/test_host.c source/plugin.c source/needs.c source/state.c \
+    source/hud.c source/tracking.c source/clothing.c source/reactions.c \
+    -lm -o /tmp/test_host
+  /tmp/test_host
+
+  g++ -std=c++17 -Wall -Wextra -Werror -O2 -I source \
+    tests/test_shape.cpp -lm -o /tmp/test_shape
+  /tmp/test_shape
