@@ -32,25 +32,31 @@
 
 static const uint64_t conditions[]={WANTED,ENT_AIR,CLIMBING,FALLING,RAGDOLL,SWIM,GET_IN,GET_UP,ACTION_MODE,IN_MELEE,IN_PAIN};
 
-/* Verified 1.0.2.1 Stand scenarios (from Kerosene animations_data.inc) */
-static const uint32_t wait_idle1  = 0x27800188u; /* Wait (Female, Male) #1 */
-static const uint32_t wait_idle2  = 0xC6315488u; /* Wait (Female, Male) #2 */
-static const uint32_t stressed    = 0x151CCB19u; /* Stressed (Female, Male) */
-static const uint32_t ill         = 0xCEAEE720u; /* Ill (Female, Male) */
-static const uint32_t spent       = 0xCFC20DF1u; /* Exhausted (Female, Male) */
-static const uint32_t tweak_male  = 0x5FD414D0u; /* Tweak (Male) — frantic restless fidget */
-static const uint32_t pee_male    = 0xA1FE7ED0u; /* Pee (Male) — urinal/quick-leak visit */
-static const uint32_t wash_female = 0x1F808E07u; /* Mirror Oversink (Female) — sink wash-up */
-static const uint32_t wash_tall   = 0x9A394245u; /* Mirror Tall (Female, Male) — sink wash-up */
+/* Verified 1.0.2.1 scenarios (from Kerosene animations_data.inc) */
+static const uint32_t wait_idle1     = 0x27800188u; /* Wait (Female, Male) #1 */
+static const uint32_t wait_idle2     = 0xC6315488u; /* Wait (Female, Male) #2 */
+static const uint32_t stressed       = 0x151CCB19u; /* Stressed (Female, Male) */
+static const uint32_t ill            = 0xCEAEE720u; /* Ill (Female, Male) */
+static const uint32_t spent          = 0xCFC20DF1u; /* Exhausted (Female, Male) */
+static const uint32_t tweak_male     = 0x5FD414D0u; /* Tweak (Male) — frantic restless fidget */
+static const uint32_t pee_male       = 0xA1FE7ED0u; /* Pee (Male) — urinal/quick-leak/wetting */
+static const uint32_t squat1         = 0x14EF9BBAu; /* Group 12 Squat — bowel/female release */
+static const uint32_t squat2         = 0x42ABB12Bu; /* Group 12 Squat alt */
+static const uint32_t sit_hunch_male = 0x48C38544u; /* Sit Bench No Back Hunch (Male) — toilet */
+static const uint32_t chair_ill      = 0xCF24DD08u; /* Chair Ill (Female, Male) — toilet */
+static const uint32_t wash_female    = 0x1F808E07u; /* Mirror Oversink (Female) — sink wash-up */
+static const uint32_t wash_tall      = 0x9A394245u; /* Mirror Tall (Female, Male) — sink wash-up */
 
 static struct {
     bool speech_ok, motion_ok, active, pending, gesture, playing, stationary, preview;
-    bool visit_anim;
+    bool visit_anim, visit_was_wash;
     int who;
     Ref ped;
     Cue line;
     uint32_t since, last, last_sample, stationary_at, remind, stain_idle_at, subtitle_at, anim_at;
-    bool acted, confirmed, foley, staged;
+    uint32_t last_grumble_at, last_squish_at;
+    Vec last_pos;
+    bool acted, confirmed, foley, staged, has_pos;
     unsigned variations, anim_toggle;
     uint32_t own_idle, duration;
     const char *caption;
@@ -73,10 +79,14 @@ static bool ped_test(Ref ped,uint64_t n,bool flag) {
     if (flag) nativePush64(0);
     return (uint32_t)nativeCall()[0]!=0;
 }
-static bool interrupted(Ref ped) {
+static bool in_cutscene(void) {
     if (!r.speech_ok) return false;
     nativeInit(CINEMA);
-    if ((uint32_t)nativeCall()[0]) return true;
+    return (uint32_t)nativeCall()[0]!=0;
+}
+static bool interrupted(Ref ped) {
+    if (!r.speech_ok) return false;
+    if (in_cutscene()) return true;
     nativeInit(CONVERSATION);
     nativePush64(0);
     if ((uint32_t)nativeCall()[0]) return true;
@@ -96,8 +106,10 @@ static uint32_t idle_for(Cue line, int who, unsigned toggle) {
     case G50: return (toggle & 1u) ? stressed : wait_idle2;
     case B80: return stressed;
     case B100: return (who == JASON && (toggle & 1u)) ? tweak_male : stressed;
-    case GOT_LEAK: case GOT_WET: case GOT_DRENCH: return stressed;
-    case G80: case G100: case GOT_SOILED: case GOT_OVERLOAD: case GOT_BOTH: return ill;
+    case GOT_LEAK: return stressed;
+    case GOT_WET: case GOT_DRENCH: return (who == JASON) ? pee_male : squat1;
+    case G80: case G100: return ill;
+    case GOT_SOILED: case GOT_OVERLOAD: case GOT_BOTH: return (toggle & 1u) ? squat2 : squat1;
     case RELIEF: case CLEANED: return spent;
     default: return 0;
     }
@@ -128,9 +140,9 @@ static void gesture(Ref ped, Cue line, uint32_t t) {
     else if (line==RELIEF || line==CLEANED) duration=1800;
     else if (line==B80 || line==G80 || line==B100 || line==G100) duration=2150;
     else if (line==GOT_LEAK) duration=2250;
-    else if (line==GOT_WET) duration=2900;
-    else if (line==GOT_DRENCH) duration=3500;
-    else if (line==GOT_SOILED || line==GOT_OVERLOAD || line==GOT_BOTH) duration=4000;
+    else if (line==GOT_WET) duration=3000;
+    else if (line==GOT_DRENCH) duration=3600;
+    else if (line==GOT_SOILED || line==GOT_OVERLOAD || line==GOT_BOTH) duration=3800;
     start_scenario(ped, scene, duration, t);
 }
 static void release_own_idle(Ref ped) {
@@ -177,7 +189,7 @@ static void enqueue(Cue line,bool preview,const Config *c,uint32_t t) {
     r.line=line;
     r.preview=preview;
     r.staged=is_accident_cue(line);
-    r.foley=r.staged && c->foley && r.speech_ok;
+    r.foley=r.staged && c->foley;
     r.pending=c->subtitles;
     r.gesture=c->gestures && r.motion_ok && idle_for(line, r.who, r.anim_toggle)!=0;
 }
@@ -192,14 +204,14 @@ static void show_caption(const Config *c,uint32_t t) {
 static void try_idle(const Needs *s,Ref ped,uint32_t t,uint32_t wait) {
     const Sample *p=&s->prev;
     if (!r.gesture) return;
-    if (!p->on_foot || (r.acted && t-r.anim_at<3200) || !available(ped,true)) {
+    if (!p->on_foot || (r.acted && t-r.anim_at<2800) || !available(ped,true)) {
         r.stationary=false; return;
     }
     if (!r.stationary) { r.stationary=true; r.stationary_at=t; }
     if (t-r.stationary_at<wait) return;
     gesture(ped,r.line,t);
     r.gesture=false;
-    if (s->cfg.debug) logLine("Bathroom Needs | Timed standing reaction requested.");
+    if (s->cfg.debug) logLine("Bathroom Needs | Going/reaction scenario started.");
 }
 static const char *foley_prefix_for(const Needs *s) {
     if (is_wet_cue(r.line)) {
@@ -215,21 +227,24 @@ static const char *foley_prefix_for(const Needs *s) {
 }
 static void sequence(const Needs *s,Ref ped,uint32_t t,bool menu) {
     uint32_t age=t-s->scene.start;
-    if (age>1700) r.gesture=false;
-    if (age>1350) r.foley=false;
+    if (age>2200) r.gesture=false;
+    if (age>2400) r.foley=false;
     if (age>5200) r.pending=false;
     if (!r.gesture && !r.foley && !r.pending) return;
-    if (menu || interrupted(ped)) { r.stationary=false; return; }
-    try_idle(s,ped,t,180);
-    if (r.foley && age>=550) {
+    if (menu || in_cutscene()) { r.stationary=false; return; }
+    /* Play accident foley right away (forced over ambient audio; not blocked by nearby NPC chatter!) */
+    if (r.foley && age>=120) {
         r.foley=false;
         unsigned var=1u+(r.variations++%2u);
         const char *pfx=foley_prefix_for(s);
-        bool played=play_foley_named(pfx,var);
-        if (s->cfg.debug) logLine(played ? "Bathroom Needs | Accident sound started." :
-                                         "Bathroom Needs | Accident sound unavailable or busy.");
+        bool played=play_foley_force(pfx,var);
+        if (s->cfg.debug) logLine(played ? "Bathroom Needs | Accident foley started." :
+                                         "Bathroom Needs | Accident foley unavailable.");
     }
-    if (r.pending && age>=2900 && (!r.playing || t-r.last>=3200)) show_caption(&s->cfg,t);
+    if (!interrupted(ped)) {
+        try_idle(s,ped,t,0);
+        if (r.pending && age>=2600 && (!r.playing || t-r.last>=3200)) show_caption(&s->cfg,t);
+    }
 }
 void react_sample(const Needs *s,Ref ped,bool hide,bool menu,bool preview) {
     const Sample *p=&s->prev;
@@ -239,6 +254,7 @@ void react_sample(const Needs *s,Ref ped,bool hide,bool menu,bool preview) {
         r.own_idle=0;
         r.visit_anim=false;
         r.active=false;
+        r.has_pos=false;
         r.caption=NULL;
         return;
     }
@@ -252,38 +268,62 @@ void react_sample(const Needs *s,Ref ped,bool hide,bool menu,bool preview) {
         r.who=p->who;
         r.playing=r.acted=false;
         r.remind=r.stain_idle_at=t;
+        r.last_grumble_at=t-10000u;
+        r.last_squish_at=t-12000u;
+        r.last_pos=p->pos;
+        r.has_pos=true;
     }
     r.last_sample=t;
     check_idle(ped,t,p->on_foot);
     if (r.caption && t-r.subtitle_at>=3600) r.caption=NULL;
 
-    /* Restroom & sink wash-up visit animations (verified 1.0.2.1 Stand scenarios) */
+    /* Restroom & sink wash-up visit animations + realistic toilet/wash/flush audio */
     if (s->visit.active) {
         clear_queued();
         r.caption=NULL;
         if (!r.visit_anim) {
             r.visit_anim = true;
-            if (!s->visit.wash && !s->visit.both && s->cfg.foley && r.speech_ok && !menu && !interrupted(ped)) {
-                play_foley_named("wet_full", 1);
+            r.visit_was_wash = s->visit.wash;
+            if (s->cfg.foley && !menu && !in_cutscene()) {
+                unsigned var = 1u + (r.variations++ % 2u);
+                if (s->visit.wash) play_foley_force("wash", var);
+                else if (!s->visit.both) play_foley_force("toilet_pee", var);
+                else play_foley_force("accident_bulky", var);
             }
             if (s->cfg.gestures && r.motion_ok && p->on_foot && !menu &&
                 !interrupted(ped) && available(ped,true)) {
                 uint32_t vscene = 0;
                 if (s->visit.wash) vscene = (r.who == LUCIA) ? wash_female : wash_tall;
-                else if (!s->visit.both && r.who == JASON) vscene = pee_male;
-                else vscene = wait_idle1;
+                else if (!s->visit.both) vscene = (r.who == JASON) ? pee_male : squat1;
+                else vscene = (r.who == JASON) ? sit_hunch_male : chair_ill;
                 start_scenario(ped, vscene, s->visit.duration, t);
             }
         }
+        r.last_pos=p->pos;
         return;
     } else if (r.visit_anim) {
         r.visit_anim = false;
         release_own_idle(ped);
+        /* Play realistic porcelain toilet flush when finishing any non-wash restroom visit */
+        if (!r.visit_was_wash && s->visit.duration > 0u && s->visit.ms >= s->visit.duration &&
+            s->cfg.foley && !menu && !in_cutscene()) {
+            play_foley_force("flush", 1u + (r.variations++ % 2u));
+        }
     }
 
     const Profile *a=&s->save.player[p->who];
     unsigned worst=a->level[BOWELS]>=a->level[BLADDER] ? BOWELS : BLADDER;
-    if (s->scene.queued) { clear_queued(); r.caption=NULL; return; }
+
+    /* Stomach/bowel grumble on desperation cramp jolts or high-urgency transitions */
+    if (s->cfg.foley && !menu && !in_cutscene() && !s->scene.running &&
+        ((s->jolt_amp > 0.0f && t - r.last_grumble_at >= 4500u) ||
+         ((s->cue == G50 || s->cue == G80 || s->cue == G100 || s->cue == B80 || s->cue == B100) &&
+          t - r.last_grumble_at >= 6000u))) {
+        r.last_grumble_at = t;
+        play_foley_named("grumble", 1u + (r.variations++ % 2u));
+    }
+
+    if (s->scene.queued) { clear_queued(); r.caption=NULL; r.last_pos=p->pos; return; }
     if (r.staged && !s->scene.running) clear_queued();
     if (s->scene.running) {
         if (s->cue==s->scene.kind) {
@@ -292,6 +332,7 @@ void react_sample(const Needs *s,Ref ped,bool hide,bool menu,bool preview) {
         }
         if (r.staged) {
             sequence(s,ped,t,menu);
+            r.last_pos=p->pos;
             return;
         }
     }
@@ -301,9 +342,22 @@ void react_sample(const Needs *s,Ref ped,bool hide,bool menu,bool preview) {
         if (!r.pending && !r.gesture && t-r.remind>=remind_gap) {
             Cue reminder=(Cue)((a->level[worst]>=100 ? B100 : B80)+worst);
             enqueue(reminder,false,&s->cfg,t);
+            if (s->cfg.foley && !menu && !in_cutscene() && t - r.last_grumble_at >= 8000u) {
+                r.last_grumble_at = t;
+                play_foley_named("grumble", 1u + (r.variations++ % 2u));
+            }
         }
     } else {
         r.remind=t;
+        /* Subtle wet/loaded walking squelch while moving on foot when heavily stained */
+        if (r.has_pos && a->stains && p->on_foot && s->cfg.foley && !menu && !in_cutscene() &&
+            t - r.last_squish_at >= 10500u) {
+            float dx = p->pos.x - r.last_pos.x, dy = p->pos.y - r.last_pos.y;
+            if (dx*dx + dy*dy > 0.16f && ((a->stains & SOILED) || s->wet_kind[p->who] == WET_DRENCH)) {
+                r.last_squish_at = t;
+                play_foley_named("squish", 1u + (r.variations++ % 2u));
+            }
+        }
         /* Subtle periodic embarrassed/uncomfortable idle while walking around stained */
         if (a->stains && s->cfg.gestures && r.motion_ok && !r.pending && !r.gesture &&
             !r.own_idle && p->on_foot && !menu && t - r.stain_idle_at >= 32000) {
@@ -316,17 +370,16 @@ void react_sample(const Needs *s,Ref ped,bool hide,bool menu,bool preview) {
             }
         }
     }
+    r.last_pos=p->pos;
     if (!r.pending && !r.gesture) return;
     if (t-r.since>8500) { clear_queued(); return; }
     if (menu || interrupted(ped)) { r.stationary=false; return; }
     if (r.pending) {
-        /* Rising urgency and accidents can supersede a low warning, but
-           allow the last short line to finish. No queue of old complaints. */
         uint32_t gap=r.preview || r.line>=B100 ? 3200 : 6500;
         if (r.playing && t-r.last<gap) return;
         show_caption(&s->cfg,t);
     }
-    uint32_t wait_ms = (r.line >= B80 && r.line <= G100) ? 280u : 420u;
+    uint32_t wait_ms = (r.line >= B80 && r.line <= G100) ? 240u : 380u;
     try_idle(s,ped,t,wait_ms);
 }
 void draw_subtitle(const Needs *s) {

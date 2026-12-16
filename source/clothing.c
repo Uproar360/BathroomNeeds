@@ -58,7 +58,8 @@ static void format_report(int live, const BNTelemetry *t) {
     else if (t->bone_status == -2) snprintf(bones, sizeof bones, "Bones none");
     else snprintf(bones, sizeof bones, "Bones ready");
 
-    if (t->mesh_status == 2) snprintf(mesh, sizeof mesh, "Morph(%uv)", t->mesh_verts_moved);
+    if (t->mesh_status == 3) snprintf(mesh, sizeof mesh, "DiaperOBJ(%uv)", t->mesh_verts_moved);
+    else if (t->mesh_status == 2) snprintf(mesh, sizeof mesh, "Morph(%uv)", t->mesh_verts_moved);
     else if (t->mesh_status > 0) snprintf(mesh, sizeof mesh, "Mesh(%uL %uv)", t->mesh_lods, t->mesh_verts_moved);
     else if (t->mesh_status == -1) snprintf(mesh, sizeof mesh, "Mesh unreadable");
     else if (t->mesh_status == -2) snprintf(mesh, sizeof mesh, "No pants mesh");
@@ -165,11 +166,24 @@ static void apply_movement_debuff(const Needs *s, Ref ped, unsigned saved_stains
         stam_mult += stg >= 3u ? 0.75f : stg == 2u ? 0.55f : 0.35f;
     }
 
+    /* Involuntary stumble/halt during peak active accident release so the character visibly stops to go */
+    bool peak_release = false;
+    if (s->scene.running && !s->scene.preview) {
+        uint32_t age = s->prev.ms - s->scene.start;
+        if (age >= 120u && age <= 3100u) {
+            float stop_p = is_wet_cue(s->scene.kind) ? 0.52f : 0.74f;
+            if (stop_p > penalty) penalty = stop_p;
+            stam_mult += 0.45f;
+            peak_release = true;
+        }
+    }
+
     if (penalty <= 0.0f && stam_mult <= 1.001f) {
         clear_movement_debuff(ped);
         return;
     }
-    if (penalty > 0.26f) penalty = 0.26f;
+    float max_pen = peak_release ? 0.76f : 0.26f;
+    if (penalty > max_pen) penalty = max_pen;
     if (stam_mult > 1.95f) stam_mult = 1.95f;
 
     if (fx.can_move_rate && penalty > 0.0f) {
@@ -249,7 +263,7 @@ void clothes_init(const Config *cfg) {
     fx.can_stamina_dep = nativeExists(STAMINA_DEP_SET);
     fx.can_cam_shake = nativeExists(CAM_SHAKE);
     clothes_clear(0);
-    logLine("Bathroom Needs 0.7.0 | Standalone garment engine + stock Kerosene support active (zero global wetness, zero ReShade).");
+    logLine("Bathroom Needs 0.8.0 | Standalone garment engine + Diaper Shell/OBJ + strain pose active.");
 }
 
 static bool same_actor(const Sample *p, Ref ped) {
@@ -279,10 +293,9 @@ void clothes_sample(Needs *s, Ref ped, bool menu, Action button) {
         logLine(s->notice);
         char detail[240];
         snprintf(detail, sizeof detail,
-                 "Bathroom Needs 0.7.0 diag | mesh=%d bones=%d spring=%d widen=%d tint=%d splat=%d debuff=%d [exp: dirt=%d(%d)] piece=%016llX clamped=%u",
+                 "Bathroom Needs 0.8.0 diag | mesh=%d bones=%d spring=%d widen=%d tint=%d diaper=%d splat=%d debuff=%d piece=%016llX clamped=%u",
                  s->cfg.garment_mesh, s->cfg.garment_bones, s->cfg.garment_spring,
-                 s->cfg.mesh_widen_box, s->cfg.pants_tint, s->cfg.screen_splat, s->cfg.accident_debuff,
-                 s->cfg.lower_dirt_zone, fx.can_dirt_zone,
+                 s->cfg.mesh_widen_box, s->cfg.pants_tint, s->cfg.diaper_mode, s->cfg.screen_splat, s->cfg.accident_debuff,
                  (unsigned long long)fx.tel.mesh_piece_id, fx.tel.mesh_verts_clamped);
         logLine(detail);
     }
@@ -363,7 +376,8 @@ bool clothes_wanted(const Needs *s) {
     const Sample *p = &s->prev;
     if (!p->active || !p->on_foot) return false;
     return s->scene.running || s->scene.queued || s->save.player[p->who].stains ||
-           s->preview_hold != 0 || s->diag_seq != fx.sent_diag || s->cmd_seq != fx.sent_cmd;
+           s->preview_hold != 0 || s->cfg.diaper_mode || s->hold.active ||
+           visual_busy() || s->diag_seq != fx.sent_diag || s->cmd_seq != fx.sent_cmd;
 }
 
 static float ease(uint32_t t, uint32_t begin, uint32_t end) {
@@ -391,14 +405,19 @@ void clothes_frame(const Needs *s, Ref ped, uint32_t game_ms, uint64_t wall_ms) 
     unsigned stage = (s->preview_hold & SOILED) ? s->preview_stage :
                      (saved & SOILED) ? s->mess_stage[p->who] : 1u;
 
+    /* Compute procedural going/strain posture (squat + hunched torso + rhythmic contractions) */
+    float act_pose = 0.0f;
+    uint32_t act_kind = BN_ACT_NONE;
+    float act_pulse = 0.0f;
+
     uint32_t age = game_ms - s->scene.start;
     if (s->scene.running && age < 7200) {
         if (!(s->scene.before & SOILED) && !is_wet_cue(s->scene.kind)) {
-            mess = (s->preview_hold & SOILED) ? 1.0f : (0.46f * ease(age, 970, 1570) + 0.54f * ease(age, 1850, 2680));
+            mess = (s->preview_hold & SOILED) ? 1.0f : (0.46f * ease(age, 550, 1450) + 0.54f * ease(age, 1650, 2750));
             if (mtype == MESS_NONE) mtype = s->scene.mess != MESS_NONE ? s->scene.mess : MESS_BULKY;
         }
         if (!(s->scene.before & WET) && !is_mess_cue(s->scene.kind)) {
-            wet = (s->preview_hold & WET) ? 1.0f : ease(age, 400, 2050);
+            wet = (s->preview_hold & WET) ? 1.0f : ease(age, 250, 2100);
             if (wtype == WET_NONE) wtype = s->scene.wet != WET_NONE ? s->scene.wet : WET_FULL;
         }
         if (s->scene.preview) {
@@ -406,7 +425,24 @@ void clothes_frame(const Needs *s, Ref ped, uint32_t game_ms, uint64_t wall_ms) 
             if (!((saved | s->preview_hold) & WET)) wet *= fade;
             if (!((saved | s->preview_hold) & SOILED)) mess *= fade;
         }
+        if (s->cfg.gestures && age < 4400) {
+            float up = ease(age, 60, 480);
+            float dn = 1.0f - ease(age, 3150, 4300);
+            act_pose = up * dn;
+            act_kind = is_wet_cue(s->scene.kind) ? BN_ACT_PEE : BN_ACT_MESS;
+            float sec = (float)age * 0.001f;
+            /* Synced multi-wave straining pulse during release */
+            act_pulse = sinf(sec * 5.6f) * 0.72f + sinf(sec * 11.8f) * 0.28f;
+        }
+    } else if (s->hold.active && s->cfg.gestures) {
+        float urg = 1.0f - (s->hold.control * 0.01f);
+        if (urg < 0.0f) urg = 0.0f;
+        if (urg > 1.0f) urg = 1.0f;
+        act_pose = 0.35f + 0.55f * urg;
+        act_kind = BN_ACT_HOLD;
+        act_pulse = sinf((float)(wall_ms % 60000u) * 0.0065f);
     }
+
     if (mess > 0.f && mtype == MESS_NONE) mtype = MESS_BULKY;
     if (wet > 0.f && wtype == WET_NONE) wtype = WET_FULL;
     if (stage < 1u) stage = 1u;
@@ -417,6 +453,7 @@ void clothes_frame(const Needs *s, Ref ped, uint32_t game_ms, uint64_t wall_ms) 
     if (s->cfg.garment_spring) flags |= BN_FLAG_SPRING;
     if (s->cfg.mesh_widen_box) flags |= BN_FLAG_WIDEN_BOX;
     if (s->cfg.pants_tint) flags |= BN_FLAG_TINT;
+    if (s->cfg.diaper_mode) flags |= BN_FLAG_DIAPER_SHELL;
     if (s->cfg.debug) flags |= BN_FLAG_DIAG;
 
     BNFrame packet = {
@@ -430,14 +467,17 @@ void clothes_frame(const Needs *s, Ref ped, uint32_t game_ms, uint64_t wall_ms) 
         .flags = flags,
         .diag_seq = s->diag_seq,
         .cmd_seq = s->cmd_seq,
-        .cmd_code = s->cmd_code
+        .cmd_code = s->cmd_code,
+        .action_pose = act_pose,
+        .action_kind = act_kind,
+        .action_pulse = act_pulse
     };
     visual_set_ped(ped.a, ped.b);
     if (transmit(&packet)) {
         fx.sent_diag = s->diag_seq;
         fx.sent_cmd = s->cmd_seq;
         fx.sent_cmd_code = s->cmd_code;
-        fx.active = (mess > 0.0f || wet > 0.0f);
+        fx.active = (mess > 0.0f || wet > 0.0f || s->cfg.diaper_mode || act_pose > 0.0f || visual_busy());
     }
 
     apply_experimental_dirt(&s->cfg, p->who, wet, wtype, mess, mtype);

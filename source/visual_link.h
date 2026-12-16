@@ -8,12 +8,13 @@
    Zero ReShade, zero screen overlays, zero global ped wetness, zero body-fat enlargement. */
 
 enum {
-    BN_FLAG_BONES     = 1u << 0, /* Localized rear/crotch gm_l01_* bone deformation */
-    BN_FLAG_MESH      = 1u << 1, /* Localized pants 0x4042 vertex deformation */
-    BN_FLAG_WIDEN_BOX = 1u << 2, /* Expand pants quantization header box (+0x60/+0x70) */
-    BN_FLAG_SPRING    = 1u << 3, /* Weighted damped-spring motion during animations */
-    BN_FLAG_DIAG      = 1u << 4, /* Verbose diagnostics to ViceHook.log */
-    BN_FLAG_TINT      = 1u << 5  /* Pants-only material darkening via 0x4d36f0 tiletint */
+    BN_FLAG_BONES        = 1u << 0, /* Localized rear/crotch gm_l01_* bone deformation */
+    BN_FLAG_MESH         = 1u << 1, /* Localized pants 0x4042 vertex deformation */
+    BN_FLAG_WIDEN_BOX    = 1u << 2, /* Expand pants quantization header box (+0x60/+0x70) */
+    BN_FLAG_SPRING       = 1u << 3, /* Weighted damped-spring motion during animations */
+    BN_FLAG_DIAG         = 1u << 4, /* Verbose diagnostics to ViceHook.log */
+    BN_FLAG_TINT         = 1u << 5, /* Pants-only material darkening via 0x4d36f0 tiletint */
+    BN_FLAG_DIAPER_SHELL = 1u << 6  /* Padded diaper shell / custom diaper.obj shrinkwrap even while clean */
 };
 
 typedef enum {
@@ -31,11 +32,19 @@ typedef enum {
 } BNWetType;
 
 typedef enum {
-    BN_CMD_NONE        = 0,
-    BN_CMD_EQUIP_HERO  = 1, /* Equip Showcase Light Gray Sweatpants (Jason/Lucia) */
-    BN_CMD_EXPORT_OBJ  = 2, /* Export currently worn pants LOD0 vertices to .obj */
-    BN_CMD_RELOAD_MORPH= 3  /* Reload custom Blender .obj morph target for worn pants */
+    BN_CMD_NONE              = 0,
+    BN_CMD_EQUIP_HERO        = 1, /* Equip Showcase Light Gray Sweatpants (Jason/Lucia) */
+    BN_CMD_EXPORT_OBJ        = 2, /* Export currently worn pants LOD0 vertices to .obj */
+    BN_CMD_RELOAD_MORPH      = 3, /* Reload custom Blender .obj morph or diaper.obj shrinkwrap */
+    BN_CMD_EQUIP_DIAPER_BASE = 4  /* Equip smooth white full-coverage bottoms for diaper shell / diaper.obj */
 } BNCmdCode;
+
+typedef enum {
+    BN_ACT_NONE = 0,
+    BN_ACT_HOLD = 1, /* 100% desperation slight tuck / restless knees-in posture */
+    BN_ACT_PEE  = 2, /* Wetting release slight knee bend & hip drop */
+    BN_ACT_MESS = 3  /* Messing release squat/hunch & rhythmic pushing shudder */
+} BNActionKind;
 
 typedef struct BNFrame {
     int32_t who;         /* 0 = Jason, 1 = Lucia, -1 = none */
@@ -49,11 +58,14 @@ typedef struct BNFrame {
     uint32_t diag_seq;   /* Monotonic counter requesting a one-shot diagnostic dump */
     uint32_t cmd_seq;    /* Monotonic counter for one-shot Kerosene commands */
     uint32_t cmd_code;   /* BNCmdCode */
+    float action_pose;   /* 0.0 .. 1.0 procedural squat/hunch/strain posture weight */
+    uint32_t action_kind;/* BNActionKind (0..3) */
+    float action_pulse;  /* -1.0 .. +1.0 rhythmic pushing/shudder wave */
 } BNFrame;
 
 typedef struct BNTelemetry {
     int32_t bone_status;         /* 0 idle, 1 active, -1 pose hook unavailable, -2 no gm_l01 bones */
-    int32_t mesh_status;         /* 0 idle, 1 active, 2 custom Blender morph active, -1/-2/-3 error */
+    int32_t mesh_status;         /* 0 idle, 1 active, 2 custom morph, 3 custom diaper.obj shrinkwrap */
     int32_t tint_status;         /* 0 idle, 1 pants-only darkened, -1 unsupported, -2 no tint layer */
     uint32_t bone_count;         /* Bound lower-rear/crotch gm_l01_* bone count */
     uint32_t mesh_lods;          /* Modified LOD count on active pants piece */
@@ -96,7 +108,7 @@ typedef struct BNChannel {
     BNTelemetry tel;
 } BNChannel;
 
-#define BN_TAG 0x06424150u
+#define BN_TAG 0x08424150u
 static HANDLE bn_mapping, bn_mutex;
 static BNChannel *bn_channel;
 

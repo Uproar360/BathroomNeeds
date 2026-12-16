@@ -306,19 +306,84 @@ static void test_bones_and_spring() {
     puts("PASS  cheek-hiding gm_l01_* bones (zero lb/rb bloat, inward cheek merge, low pouch drop) & spring");
 }
 
+static void test_diaper_shell_and_custom_obj() {
+    // 1. Built-in Diaper Shell mode works cleanly even with amount == 0 and wet == 0
+    std::vector<double> P;
+    for (int iz = 0; iz < 20; ++iz) {
+        const double z = -0.45 + 0.48 * double(iz) / 19.0;
+        for (int ia = 0; ia < 32; ++ia) {
+            const double ang = 6.28318530718 * double(ia) / 32.0;
+            const double x = 0.17 * std::cos(ang);
+            double y = 0.11 * std::sin(ang);
+            if (y > 0.0 && std::fabs(x) < 0.04 && z > -0.22 && z < -0.04) y -= 0.032; // buttcrack cleft
+            P.push_back(x); P.push_back(y); P.push_back(z);
+        }
+    }
+    std::vector<double> Q;
+    bngarment::MeshDeformStats st{};
+    bngarment::sculpt_pants_vertices(P, 0.f, BN_MESS_NONE, 1, 0.f, BN_WET_NONE, 1.15f, Q, st, 1, true);
+    assert(st.moved > 100 && st.max_disp > 0.025f);
+    // Verify cleft bridged outward and front diaper panel puffed outward
+    double cleft_push = 0.0, front_puff = 0.0;
+    for (size_t i = 0; i < P.size() / 3; ++i) {
+        const double x = P[3 * i + 0], y = P[3 * i + 1], z = P[3 * i + 2];
+        if (z > -0.20 && z < -0.08 && std::fabs(x) < 0.03 && y > 0.04)
+            cleft_push = std::max(cleft_push, Q[3 * i + 1] - y);
+        if (z > -0.24 && z < -0.10 && std::fabs(x) < 0.06 && y < -0.08)
+            front_puff = std::max(front_puff, y - Q[3 * i + 1]);
+    }
+    assert(cleft_push > 0.030 && front_puff > 0.015);
+
+    // 2. Universal arbitrary-topology diaper.obj shrinkwrap (simple closed box/capsule .obj with only 8 verts & 6 quads!)
+    const char* obj_text =
+        "# Sample arbitrary-topology padded diaper shell .obj\n"
+        "v -0.24 -0.19  0.02\n"
+        "v  0.24 -0.19  0.02\n"
+        "v  0.24  0.22  0.02\n"
+        "v -0.24  0.22  0.02\n"
+        "v -0.22 -0.18 -0.34\n"
+        "v  0.22 -0.18 -0.34\n"
+        "v  0.22  0.24 -0.34\n"
+        "v -0.22  0.24 -0.34\n"
+        "f 1 2 6 5\n"
+        "f 2 3 7 6\n"
+        "f 3 4 8 7\n"
+        "f 4 1 5 8\n"
+        "f 5 6 7 8\n"
+        "f 1 4 3 2\n";
+    bngarment::CustomObjSurface surf;
+    assert(bngarment::parse_obj_surface(obj_text, std::strlen(obj_text), surf));
+    assert(surf.vertCount() == 8 && surf.triCount() == 12);
+
+    std::vector<double> Qs;
+    bngarment::MeshDeformStats sts{};
+    assert(bngarment::project_custom_obj_onto_garment(P, surf, 1.0f, 1, Qs, sts));
+    assert(sts.used_custom_surface && sts.moved > 150 && sts.max_disp > 0.03f);
+    // Ensure vertices only expand outward (never collapse inward through skin!)
+    for (size_t i = 0; i < P.size() / 3; ++i) {
+        const double r0 = std::hypot(P[3 * i + 0], P[3 * i + 1]);
+        const double r1 = std::hypot(Qs[3 * i + 0], Qs[3 * i + 1]);
+        assert(r1 + 1e-4 >= r0);
+    }
+    puts("PASS  built-in Diaper Shell mode & universal arbitrary-topology diaper.obj shrinkwrap");
+}
+
 static void test_receiver_ipc() {
     bngarment::Receiver rx;
     BNFrame f{};
     f.who = 1; f.amount = 0.9f; f.wet_amount = 0.8f; f.intensity = 1.4f;
     f.mess_type = BN_MESS_LOOSE; f.wet_type = BN_WET_DRENCH; f.mess_stage = 3;
-    f.flags = BN_FLAG_BONES | BN_FLAG_MESH | BN_FLAG_SPRING | BN_FLAG_WIDEN_BOX | BN_FLAG_TINT;
-    f.diag_seq = 5; f.cmd_seq = 2; f.cmd_code = BN_CMD_EQUIP_HERO;
+    f.flags = BN_FLAG_BONES | BN_FLAG_MESH | BN_FLAG_SPRING | BN_FLAG_WIDEN_BOX | BN_FLAG_TINT | BN_FLAG_DIAPER_SHELL;
+    f.diag_seq = 5; f.cmd_seq = 2; f.cmd_code = BN_CMD_EQUIP_DIAPER_BASE;
+    f.action_pose = 0.85f; f.action_kind = BN_ACT_MESS; f.action_pulse = 0.5f;
     rx.accept(1, f, 1000);
     assert(rx.active(1) && !rx.active(0) && rx.messType() == BN_MESS_LOOSE && rx.wetType() == BN_WET_DRENCH);
-    assert(rx.messStage() == 3 && (rx.flags() & BN_FLAG_TINT) && rx.cmdSeq() == 2 && rx.cmdCode() == BN_CMD_EQUIP_HERO);
+    assert(rx.messStage() == 3 && (rx.flags() & BN_FLAG_TINT) && rx.diaperShell());
+    assert(rx.cmdSeq() == 2 && rx.cmdCode() == BN_CMD_EQUIP_DIAPER_BASE);
+    assert(std::fabs(rx.actionPose(1) - 0.85f) < 1e-4f && rx.actionKind() == BN_ACT_MESS);
     rx.accept(-1, f, 1260);
     assert(!rx.active(1));
-    puts("PASS  IPC receiver 3-stage mess, tint flag, command dispatch, actor guard, and expiry");
+    puts("PASS  IPC receiver 3-stage mess, Diaper Shell, strain pose, command dispatch & expiry");
 }
 
 int main() {
@@ -326,6 +391,7 @@ int main() {
     test_classify_garments();
     test_prominent_mess_and_wet_types();
     test_cheek_hiding();
+    test_diaper_shell_and_custom_obj();
     test_pants_tint();
     test_bones_and_spring();
     test_receiver_ipc();

@@ -106,6 +106,7 @@ bool load_files(Needs *s) {
     s->cfg.mesh_widen_box=setting(L"MeshWidenBox",1,0,1)!=0;
     s->cfg.pants_tint=setting(L"PantsTint",1,0,1)!=0;
     s->cfg.lower_dirt_zone=setting(L"LowerDirtZone",0,0,1)!=0;
+    s->cfg.diaper_mode=setting(L"DiaperMode",0,0,1)!=0;
     s->cfg.hud_pos=setting(L"HudPos",0,0,2);
     s->cfg.screen_splat=setting(L"ScreenSplat",1,0,1)!=0;
     s->cfg.accident_debuff=setting(L"AccidentDebuff",1,0,1)!=0;
@@ -127,26 +128,39 @@ bool save_files(const Needs *s) {
     return false;
 }
 
-bool play_foley(unsigned variant) {
+static bool play_foley_impl(const char *prefix, unsigned variant, bool force) {
     if (!voice_dir[0] || variant<1 || variant>2) return false;
+    DWORD flags = SND_ASYNC | SND_FILENAME | SND_NODEFAULT | (force ? 0u : SND_NOSTOP);
     wchar_t path[2200];
+    if (prefix && *prefix) {
+        wchar_t tag[48];
+        if (MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,prefix,-1,tag,48)) {
+            int n=swprintf(path,2200,L"%ls\\%ls%u.wav",voice_dir,tag,variant);
+            if (n>0 && n<2200 && GetFileAttributesW(path)!=INVALID_FILE_ATTRIBUTES)
+                return PlaySoundW(path,NULL,flags)!=0;
+        }
+    }
     int n=swprintf(path,2200,L"%ls\\accident%u.wav",voice_dir,variant);
     if (n<1 || n>=2200) return false;
-    return PlaySoundW(path,NULL,SND_ASYNC|SND_FILENAME|SND_NODEFAULT|SND_NOSTOP)!=0;
+    return PlaySoundW(path,NULL,flags)!=0;
+}
+bool play_foley(unsigned variant) {
+    return play_foley_impl(NULL, variant, false);
 }
 bool play_foley_named(const char *prefix, unsigned variant) {
-    if (!voice_dir[0] || !prefix || !*prefix || variant<1 || variant>2) return false;
-    wchar_t tag[48], path[2200];
-    if (!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,prefix,-1,tag,48)) return play_foley(variant);
-    int n=swprintf(path,2200,L"%ls\\%ls%u.wav",voice_dir,tag,variant);
-    if (n<1 || n>=2200) return play_foley(variant);
-    if (GetFileAttributesW(path)==INVALID_FILE_ATTRIBUTES) return play_foley(variant);
-    return PlaySoundW(path,NULL,SND_ASYNC|SND_FILENAME|SND_NODEFAULT|SND_NOSTOP)!=0;
+    return play_foley_impl(prefix, variant, false);
+}
+bool play_foley_force(const char *prefix, unsigned variant) {
+    return play_foley_impl(prefix, variant, true);
 }
 
 void visual_set_ped(uint64_t a, uint64_t b) {
     g_local_ped_a=a;
     g_local_ped_b=b;
+}
+
+bool visual_busy(void) {
+    return bn_local_garment_busy() != 0;
 }
 
 int visual_write(const BNFrame *frame, BNTelemetry *tel) {

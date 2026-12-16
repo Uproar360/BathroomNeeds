@@ -7,7 +7,7 @@ cd "$ROOT"
 MODE="${1:-test}"
 ZIG_BIN="${ZIG:-zig}"
 BUILD_DIR="${BUILD_DIR:-/tmp/bn_ci_build}"
-DIST_ZIP="${DIST_ZIP:-$ROOT/dist/BathroomNeeds-LARP-0.7.0.zip}"
+DIST_ZIP="${DIST_ZIP:-$ROOT/dist/BathroomNeeds-LARP-0.8.0.zip}"
 
 run_tests() {
     echo "==> Running offline test suites (-Wall -Wextra -Werror)..."

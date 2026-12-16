@@ -249,7 +249,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1 *o
     out->flags=0;
     snprintf(out->id,sizeof out->id,"local.bathroomneeds");
     snprintf(out->name,sizeof out->name,"Bathroom Needs");
-    snprintf(out->version,sizeof out->version,"0.7.0");
+    snprintf(out->version,sizeof out->version,"0.8.0");
     return KEROSENE_OK;
 }
 KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1 *api) {
@@ -275,22 +275,24 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1 *a
         {LOG_MEAL,"Log a missed meal","Handy if a restaurant or cutscene meal didn't register (Bladder +3, Bowels +16)."},
         {LOG_DRINK,"Log a missed drink","Handy if a drink didn't register (Bladder +14, Bowels +1)."},
         {EQUIP_HERO_PANTS,"Equip Showcase Sweatpants","Puts on Light Gray Heather sweatpants (Jason Classic Joggers / Lucia Terry Sweatpants) tuned for clear sag & tint."},
+        {EQUIP_DIAPER_BASE,"Equip White Diaper Base","Puts on smooth full-coverage white shorts (Lucia White Cycle Shorts / Jason White Swim Shorts) ideal for Diaper Shell or diaper.obj."},
+        {TOGGLE_DIAPER_MODE,"Toggle Diaper Shell / diaper.obj mode","Sculpts a thick seamless padded diaper shell even while clean — or shrinkwraps any custom mods\\BathroomNeeds\\diaper.obj onto your bottoms!"},
         {TOGGLE_PREVIEW,"Cycle live preview (Alt+7)","Cycles all 8 live looks (Heavy, Bulky, Loose, Overloaded, Leak, Full Soak, Drench, Both, Off). Won't save stains!"},
         {CLEAR_PREVIEW,"Clear live preview","Instantly puts your pants & screen back to normal without cycling through every look."},
         {CYCLE_MESS_TYPE,"Messing style (Auto/Heavy/Bulky/Loose)","Pick whether messing adapts to what you eat/drink, or lock in Heavy Load, Full Blowout, or Loose Mess."},
         {CYCLE_WET_TYPE,"Wetting style (Auto/Leak/Full/Drench)","Pick whether wetting adapts to your drinks, or lock in Damp Leak, Full Soak, or Total Drench."},
-        {PREVIEW,"Timed bowel preview (Alt+6, 7s)","Close the menu and stand still for a 7-second staged bowel preview (foley, ramp, reaction)."},
+        {PREVIEW,"Timed bowel preview (Alt+6, 7s)","Close the menu and stand still for a 7-second staged bowel preview (squat/strain, foley, ramp, reaction)."},
         {PREVIEW_WET,"Timed bladder preview (Alt+8, 7s)","Close the menu and stand still for a 7-second staged wetting preview (foley, cling, pants tint)."},
         {SHAPE_DOWN,"Tone down garment deform (Alt+[)","Dial pouch sag and volume down by 10% (0% turns garment sculpting off)."},
         {SHAPE_UP,"Boost garment deform (Alt+])","Crank pouch sag and volume up by 10% (all the way up to 200%)."},
-        {TOGGLE_MESH,"Toggle 3D pants mesh sculpting","Switch direct 0x4042 pants vertex sculpting (or custom Blender .obj morph) on or off."},
-        {TOGGLE_BONES,"Toggle garment bones","Switch localized rear/crotch gm_l01_* garment bone droop on or off."},
+        {TOGGLE_MESH,"Toggle 3D pants mesh sculpting","Switch direct 0x4042 pants vertex sculpting (or custom .obj morph / diaper.obj) on or off."},
+        {TOGGLE_BONES,"Toggle garment bones","Switch localized rear/crotch gm_l01_* garment bone droop & procedural strain posture on or off."},
         {TOGGLE_SPRING,"Toggle weighted walking sway","Switch the heavy damped-spring sway during walking and jogging on or off."},
         {TOGGLE_WIDEN_BOX,"Toggle deep rear volume (box widen)","Lets pants push past their tight default bounding box for bolder low-slung pouch fullness."},
         {TOGGLE_PANTS_TINT,"Toggle pants-only wet/mess tint","Per-garment 0x4D36F0 material darkening on pants ONLY (zero global wetness; shirt & face stay 100% dry)."},
         {TOGGLE_LOWER_DIRT,"[Exp] Toggle lower-zone darkening","Optional native lower-body darkening (OFF by default; leaves shirt and face clean)."},
         {EXPORT_PANTS_OBJ,"Export worn pants mesh (.obj)","Saves your current pants' exact LOD0 vertices to mods\\BathroomNeeds\\pants_export_<id>.obj for Blender sculpting."},
-        {RELOAD_MORPH,"Reload custom Blender morph (.obj)","Reloads any sculpted mods\\BathroomNeeds\\pants_morph_<id>.obj right into your live pants without restarting!"},
+        {RELOAD_MORPH,"Reload custom .OBJ morph / diaper.obj","Reloads mods\\BathroomNeeds\\diaper.obj, diaper_messy.obj, or vertex-matched pants_morph_<id>.obj live without restarting!"},
         {HIDE_METERS,"Toggle roleplay mode (Alt+0)","Hide meters, notices, and captions for clean immersion."},
         {VISUAL_STATUS,"Check garment status (Alt+9)","Shows live bone/mesh/tint telemetry, strength, and active preview."},
         {DIAG_DUMP,"Dump diagnostics to ViceHook.log","Writes every gm_l01_* bone slot, pants piece ID, and AABB headroom to ViceHook.log."}

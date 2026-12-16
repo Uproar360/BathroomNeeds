@@ -27,6 +27,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <map>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -53,6 +54,7 @@ constexpr uint32_t kSkelPoseRva = 0x04DA5740u;
 constexpr uint64_t kKeyRva = 0x01A67930ull;
 constexpr uint64_t kResidentRva = 0x019E4DD0ull;
 constexpr uint64_t kRequestRva = 0x007A0E80ull;
+constexpr uint64_t kRemoveRva = 0x027AB720ull;
 constexpr uint64_t kWearNative = 0x33E80177B03DA5B6ull;
 constexpr uint32_t kModelInfoOff = 0x20u;
 constexpr uint32_t kGenderOff = 0x264u;
@@ -82,6 +84,10 @@ static const uint8_t kRequestSig[] = {
     0x56, 0x57, 0x48, 0x83, 0xEC, 0x78, 0x4C, 0x89, 0xC8, 0x4C, 0x8B, 0x8C, 0x24, 0xB8,
     0x00, 0x00, 0x00, 0x48, 0x89, 0xCF, 0x48, 0x8B, 0x8C, 0x24, 0xB0, 0x00, 0x00, 0x00
 };
+static const uint8_t kRemoveSig[] = {
+    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x85, 0xC9,
+    0x74, 0x48, 0x83, 0x7A, 0x08, 0x00, 0x48, 0x89, 0xD7, 0x74, 0x3F, 0x8B, 0xA9, 0x9C, 0x00, 0x00, 0x00
+};
 
 using ResolveFn = uint64_t(__fastcall *)(const void *);
 using UpdateFn = void (*)(uintptr_t);
@@ -90,11 +96,15 @@ using ResidentFn = uint8_t(__fastcall *)(const uint8_t *);
 struct MetaDelegate { const void *ctx; uint64_t invoke, copy, destroy; };
 using RequestFn = void *(__fastcall *)(uint8_t *, const uint8_t *, uint32_t, const float *,
                                        const MetaDelegate *, const MetaDelegate *);
+struct BnCatSlice { const uint32_t *categories; uint32_t count; uint32_t reserved; };
+static_assert(sizeof(BnCatSlice) == 16);
+using RemoveCatsFn = void(__fastcall *)(uint64_t, const BnCatSlice *, void *, uint8_t);
 
 static uintptr_t g_base = 0;
 static int g_initState = 0; /* 0 unchecked, 1 ready, -1 unsupported */
 static int g_runtimeFaults = 0;
 static int g_wearCap = -1; /* -1 unchecked, 0 no, 1 yes */
+static int g_removeCap = -1; /* -1 unchecked, 0 no, 1 yes */
 static BNTelemetry g_tel{};
 
 static void bnLog(const char *fmt, ...) {
@@ -168,6 +178,18 @@ static bool bnSigOk(uint64_t rva, const uint8_t *sig, size_t len) {
            std::memcmp(buf, sig, len) == 0;
 }
 
+static bool bnSigOrDetoured(uint64_t rva, const uint8_t *sig, size_t len, size_t prefix) {
+    if (bnSigOk(rva, sig, len)) return true;
+    uint8_t buf[32] = {};
+    if (prefix >= 5 && prefix < len && len <= sizeof buf && bnCopyMem(buf, g_base + uintptr_t(rva), len)) {
+        bool nops = true;
+        for (size_t i = 5; i < prefix; ++i) nops = nops && buf[i] == 0x90;
+        if (buf[0] == 0xE9 && nops && std::memcmp(buf + prefix, sig + prefix, len - prefix) == 0)
+            return true;
+    }
+    return false;
+}
+
 template <typename T>
 static bool bnRd(uintptr_t p, T &out) {
     return bnCopyMem(&out, p, sizeof(T));
@@ -200,6 +222,38 @@ static void bnQrot(const float q[4], const float v[3], float out[3]) {
     out[0] = v[0] + w * tx + (y * tz - z * ty);
     out[1] = v[1] + w * ty + (z * tx - x * tz);
     out[2] = v[2] + w * tz + (x * ty - y * tx);
+}
+
+static void bnQmul(const float a[4], const float b[4], float o[4]) {
+    o[0] = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+    o[1] = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+    o[2] = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+    o[3] = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+}
+
+static float bnVlen(const float v[3]) {
+    return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+}
+
+static void bnArc(const float a[3], const float b[3], float q[4]) {
+    const float la = bnVlen(a), lb = bnVlen(b);
+    if (la < 1e-5f || lb < 1e-5f) { q[0] = q[1] = q[2] = 0.f; q[3] = 1.f; return; }
+    const float ax = a[0] / la, ay = a[1] / la, az = a[2] / la;
+    const float bx = b[0] / lb, by = b[1] / lb, bz = b[2] / lb;
+    const float dot = ax * bx + ay * by + az * bz;
+    if (dot < -0.9999f) { q[0] = q[1] = q[2] = 0.f; q[3] = 1.f; return; }
+    q[0] = ay * bz - az * by;
+    q[1] = az * bx - ax * bz;
+    q[2] = ax * by - ay * bx;
+    q[3] = 1.f + dot;
+    const float ql = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (ql > 1e-6f) { q[0] /= ql; q[1] /= ql; q[2] /= ql; q[3] /= ql; }
+    else { q[0] = q[1] = q[2] = 0.f; q[3] = 1.f; }
+}
+
+static void bnAxisAngle(const float axis[3], float rad, float q[4]) {
+    const float s = std::sin(rad * 0.5f), c = std::cos(rad * 0.5f);
+    q[0] = axis[0] * s; q[1] = axis[1] * s; q[2] = axis[2] * s; q[3] = c;
 }
 
 static bool bnGetModDataDir(wchar_t out[1024]) {
@@ -473,8 +527,14 @@ struct BnBoneSet {
     int anchor_cb = -1, anchor_cf = -1;
     int anchor_pelvis_bone = -1, anchor_spine0_bone = -1, anchor_lthigh_bone = -1, anchor_rthigh_bone = -1;
     int anchor_cb_bone = -1, anchor_cf_bone = -1;
+    int pose_root = -1, pose_spine1 = -1;
+    int pose_root_bone = -1, pose_spine1_bone = -1;
+    int pose_leg[2][3] = {{-1, -1, -1}, {-1, -1, -1}};
+    int pose_leg_bone[2][3] = {{-1, -1, -1}, {-1, -1, -1}};
     float amount = 0.f, wet_amount = 0.f, intensity = 0.f;
+    float action_pose = 0.f, action_pulse = 0.f;
     uint32_t mess_type = BN_MESS_NONE, wet_type = BN_WET_NONE, mess_stage = 1;
+    uint32_t action_kind = BN_ACT_NONE;
     bool use_spring = false;
     bool retire = false;
     BnBoneBindEnt e[bngarment::kPantsBoneCount];
@@ -518,14 +578,151 @@ static bool bnBoneMappingOk(const BnBoneSet &S, int count, const int16_t *map) {
     auto chk = [&](int b, int sl) { return b < 0 || (b < count && map[b] == sl); };
     if (!chk(S.anchor_pelvis_bone, S.anchor_pelvis) || !chk(S.anchor_spine0_bone, S.anchor_spine0) ||
         !chk(S.anchor_lthigh_bone, S.anchor_lthigh) || !chk(S.anchor_rthigh_bone, S.anchor_rthigh) ||
-        !chk(S.anchor_cb_bone, S.anchor_cb) || !chk(S.anchor_cf_bone, S.anchor_cf))
+        !chk(S.anchor_cb_bone, S.anchor_cb) || !chk(S.anchor_cf_bone, S.anchor_cf) ||
+        !chk(S.pose_root_bone, S.pose_root) || !chk(S.pose_spine1_bone, S.pose_spine1))
         return false;
+    for (int k = 0; k < 2; ++k)
+        for (int j = 0; j < 3; ++j)
+            if (!chk(S.pose_leg_bone[k][j], S.pose_leg[k][j])) return false;
     for (int i = 0; i < S.n; ++i) {
         const BnBoneBindEnt &e = S.e[i];
         if (e.bone < 0 || e.bone >= count || map[e.bone] != e.slot) return false;
         if (e.parent >= 0 && (e.parent >= count || map[e.parent] != e.pslot)) return false;
     }
     return true;
+}
+
+static void bnApplyActionPosture(uintptr_t skel, uintptr_t buf, int n, const BnBoneSet &S,
+                                 const float right[3], UpdateFn upd) {
+    if (S.retire || S.action_pose <= 0.005f || S.action_kind == BN_ACT_NONE) return;
+    if (S.pose_root < 0 || S.pose_root >= n) return;
+    for (int k = 0; k < 2; ++k)
+        for (int j = 0; j < 3; ++j)
+            if (S.pose_leg[k][j] < 0 || S.pose_leg[k][j] >= n) return;
+
+    const auto G = [&](int sl) -> const float * {
+        return reinterpret_cast<const float *>(buf + size_t(n + 1 + sl) * 48);
+    };
+    const auto L = [&](int sl) -> float * {
+        return reinterpret_cast<float *>(buf + size_t(sl) * 48);
+    };
+
+    float F[2][3], Qf[2][4], T0[2][3];
+    for (int k = 0; k < 2; ++k) {
+        std::memcpy(F[k], G(S.pose_leg[k][2]) + 4, 12);
+        std::memcpy(Qf[k], G(S.pose_leg[k][2]), 16);
+        std::memcpy(T0[k], G(S.pose_leg[k][0]) + 4, 12);
+    }
+    const float hip = std::min(T0[0][2], T0[1][2]) - std::min(F[0][2], F[1][2]);
+    float legs = 0.f;
+    for (int k = 0; k < 2; ++k) {
+        const float *K = G(S.pose_leg[k][1]) + 4;
+        const float a[3] = {K[0] - T0[k][0], K[1] - T0[k][1], K[2] - T0[k][2]};
+        const float b[3] = {F[k][0] - K[0], F[k][1] - K[1], F[k][2] - K[2]};
+        legs = std::max(legs, (bnVlen(a) + bnVlen(b)) * 0.995f);
+    }
+    if (!(legs > 0.15f)) return;
+    /* Only drop into squat/strain when actually standing upright on feet (never in cars/lying/swimming). */
+    const float standing = std::clamp((hip / legs - 0.62f) / 0.16f, 0.f, 1.f);
+    if (standing <= 0.05f) return;
+
+    const float w = S.action_pose * standing;
+    const float pulse = S.action_pulse;
+    float drop = 0.f, hunch_rad = 0.f;
+    if (S.action_kind == BN_ACT_MESS) {
+        drop = (0.125f + 0.022f * pulse) * w;
+        hunch_rad = (0.28f + 0.055f * pulse) * w;
+    } else if (S.action_kind == BN_ACT_PEE) {
+        drop = (0.048f + 0.010f * pulse) * w;
+        hunch_rad = (0.12f + 0.025f * pulse) * w;
+    } else { /* BN_ACT_HOLD */
+        drop = (0.032f + 0.010f * pulse) * w;
+        hunch_rad = (0.09f + 0.025f * pulse) * w;
+    }
+    drop = std::clamp(drop, 0.f, hip * 0.34f);
+
+    if (drop > 0.002f) {
+        float *rt = L(S.pose_root);
+        rt[6] -= drop;
+        upd(skel);
+
+        /* Two-bone foot-planted IK so knees bend naturally with feet staying planted on ground */
+        for (int k = 0; k < 2; ++k) {
+            const int st = S.pose_leg[k][0], sc = S.pose_leg[k][1], sf = S.pose_leg[k][2];
+            float T[3], K[3], E[3], Qt[4], Qc[4];
+            std::memcpy(T, G(st) + 4, 12);
+            std::memcpy(K, G(sc) + 4, 12);
+            std::memcpy(E, G(sf) + 4, 12);
+            std::memcpy(Qt, G(st), 16);
+            std::memcpy(Qc, G(sc), 16);
+            const float a[3] = {K[0] - T[0], K[1] - T[1], K[2] - T[2]};
+            const float b[3] = {E[0] - K[0], E[1] - K[1], E[2] - K[2]};
+            const float tf[3] = {F[k][0] - T[0], F[k][1] - T[1], F[k][2] - T[2]};
+            const float l1 = bnVlen(a), l2 = bnVlen(b);
+            float dist = bnVlen(tf);
+            if (l1 < 1e-3f || l2 < 1e-3f || dist < 1e-3f) continue;
+            const float reach = (l1 + l2) * 0.998f;
+            const float dir[3] = {tf[0] / dist, tf[1] / dist, tf[2] / dist};
+            if (dist > reach) dist = reach;
+            const float ad = a[0] * dir[0] + a[1] * dir[1] + a[2] * dir[2];
+            float pole[3] = {a[0] - dir[0] * ad, a[1] - dir[1] * ad, a[2] - dir[2] * ad};
+            float pl = bnVlen(pole);
+            if (pl < 1e-4f) {
+                const float bd = b[0] * dir[0] + b[1] * dir[1] + b[2] * dir[2];
+                pole[0] = -(b[0] - dir[0] * bd);
+                pole[1] = -(b[1] - dir[1] * bd);
+                pole[2] = -(b[2] - dir[2] * bd);
+                pl = bnVlen(pole);
+                if (pl < 1e-5f) continue;
+            }
+            const float x = (l1 * l1 - l2 * l2 + dist * dist) / (2.f * dist);
+            const float y = std::sqrt(std::max(0.f, l1 * l1 - x * x));
+            const float nk[3] = {dir[0] * x + pole[0] / pl * y, dir[1] * x + pole[1] / pl * y, dir[2] * x + pole[2] / pl * y};
+            const float nf[3] = {dir[0] * dist - nk[0], dir[1] * dist - nk[1], dir[2] * dist - nk[2]};
+            float r1[4], r2[4], b1[3], nQt[4], nQc[4], tmp[4];
+            bnArc(a, nk, r1);
+            bnQrot(r1, b, b1);
+            bnArc(b1, nf, r2);
+            bnQmul(r1, Qt, nQt);
+            bnQmul(r1, Qc, tmp);
+            bnQmul(r2, tmp, nQc);
+            float *lt = L(st), *lc = L(sc), *lf = L(sf);
+            float qp[4], inv[4], o[4], oc[4], of[4];
+            const float ltc[4] = {-lt[0], -lt[1], -lt[2], lt[3]};
+            bnQmul(Qt, ltc, qp);
+            inv[0] = -qp[0]; inv[1] = -qp[1]; inv[2] = -qp[2]; inv[3] = qp[3];
+            bnQmul(inv, nQt, o);
+            inv[0] = -nQt[0]; inv[1] = -nQt[1]; inv[2] = -nQt[2]; inv[3] = nQt[3];
+            bnQmul(inv, nQc, oc);
+            inv[0] = -nQc[0]; inv[1] = -nQc[1]; inv[2] = -nQc[2]; inv[3] = nQc[3];
+            bnQmul(inv, Qf[k], of);
+            if (!std::isfinite(o[0] + o[1] + o[2] + o[3] + oc[0] + oc[1] + oc[2] + oc[3] + of[0] + of[1] + of[2] + of[3]))
+                continue;
+            std::memcpy(lt, o, 16);
+            std::memcpy(lc, oc, 16);
+            std::memcpy(lf, of, 16);
+        }
+    }
+
+    /* Pitch lower/mid spine gently forward into a hunched straining posture */
+    auto pitch_bone = [&](int sl, float ang) {
+        if (sl < 0 || sl >= n || std::fabs(ang) < 1e-4f) return;
+        float *lb = L(sl);
+        float Gq[4], qp[4], inv[4], rot[4], nGq[4], out[4];
+        std::memcpy(Gq, G(sl), 16);
+        const float lbc[4] = {-lb[0], -lb[1], -lb[2], lb[3]};
+        bnQmul(Gq, lbc, qp);
+        bnAxisAngle(right, ang, rot);
+        bnQmul(rot, Gq, nGq);
+        inv[0] = -qp[0]; inv[1] = -qp[1]; inv[2] = -qp[2]; inv[3] = qp[3];
+        bnQmul(inv, nGq, out);
+        if (std::isfinite(out[0] + out[1] + out[2] + out[3])) std::memcpy(lb, out, 16);
+    };
+    if (hunch_rad > 0.005f) {
+        pitch_bone(S.anchor_spine0, -hunch_rad * 0.55f);
+        pitch_bone(S.pose_spine1, -hunch_rad * 0.45f);
+    }
+    upd(skel);
 }
 
 static void bnPoseInner(uintptr_t skel) {
@@ -554,10 +751,11 @@ static void bnPoseInner(uintptr_t skel) {
 
     float right[3] = {1.f, 0.f, 0.f}, back[3] = {0.f, 1.f, 0.f}, down[3] = {0.f, 0.f, -1.f};
     float spring_off[3] = {0.f, 0.f, 0.f};
-    const bool any_active = (S->amount > 0.f && S->mess_type != BN_MESS_NONE) ||
-                            (S->wet_amount > 0.f && S->wet_type != BN_WET_NONE);
+    const bool any_garment = (S->amount > 0.f && S->mess_type != BN_MESS_NONE) ||
+                             (S->wet_amount > 0.f && S->wet_type != BN_WET_NONE);
+    const bool any_action = S->action_pose > 0.005f && S->action_kind != BN_ACT_NONE;
 
-    if (!S->retire && any_active && S->anchor_pelvis >= 0 && S->anchor_spine0 >= 0 &&
+    if (!S->retire && (any_garment || any_action) && S->anchor_pelvis >= 0 && S->anchor_spine0 >= 0 &&
         S->anchor_lthigh >= 0 && S->anchor_rthigh >= 0) {
         const float *gp = G(S->anchor_pelvis) + 4;
         const float *gs = G(S->anchor_spine0) + 4;
@@ -568,13 +766,23 @@ static void bnPoseInner(uintptr_t skel) {
         const float *gcb = has_fb ? (G(S->anchor_cb) + 4) : dummy;
         const float *gcf = has_fb ? (G(S->anchor_cf) + 4) : dummy;
         bngarment::compute_pelvis_basis(gl, gr, gp, gs, has_fb, gcb, gcf, right, back, down);
-        /* Only cache rear-axis sign when pelvis is close to upright bind orientation
-           so ragdoll/rolls never flip the rear pouch onto the front! */
         if (has_fb && down[2] < -0.85f && right[0] > 0.85f && std::fabs(back[1]) > 0.85f) {
             g_bnRearSign.store(back[1] >= 0.f ? 1 : -1, std::memory_order_relaxed);
         }
 
-        if (S->use_spring && S->amount > 0.f && S->mess_type != BN_MESS_NONE) {
+        if (any_action) {
+            bnApplyActionPosture(skel, buf, n, *S, right, upd);
+            /* Refresh pelvis basis after squat/hunch so garment bones ride cleanly on the squatting pelvis */
+            gp = G(S->anchor_pelvis) + 4;
+            gs = G(S->anchor_spine0) + 4;
+            gl = G(S->anchor_lthigh) + 4;
+            gr = G(S->anchor_rthigh) + 4;
+            gcb = has_fb ? (G(S->anchor_cb) + 4) : dummy;
+            gcf = has_fb ? (G(S->anchor_cf) + 4) : dummy;
+            bngarment::compute_pelvis_basis(gl, gr, gp, gs, has_fb, gcb, gcf, right, back, down);
+        }
+
+        if (any_garment && S->use_spring && S->amount > 0.f && S->mess_type != BN_MESS_NONE) {
             LARGE_INTEGER now;
             QueryPerformanceCounter(&now);
             if (g_bnQpf == 0.0) {
@@ -592,6 +800,8 @@ static void bnPoseInner(uintptr_t skel) {
             g_poseState.spring.reset();
         }
     }
+
+    const bool any_active = any_garment;
 
     bool wrote = false;
     for (int i = 0; i < S->n; ++i) {
@@ -746,13 +956,16 @@ static void bnDetachPoseHook(bool wait) {
 static uintptr_t g_boundPed = 0;
 static int g_boundWho = -1;
 static float g_boundAmt = -1.f, g_boundWet = -1.f, g_boundInt = -1.f;
-static uint32_t g_boundTypes = 0xFFFFFFFFu, g_boundFlags = 0xFFFFFFFFu;
+static float g_boundActPose = -1.f, g_boundActPulse = -9.f;
+static uint32_t g_boundTypes = 0xFFFFFFFFu, g_boundFlags = 0xFFFFFFFFu, g_boundActKind = 0xFFFFFFFFu;
 static double g_nextBoneBind = 0.0;
 
 static void bnBindBones(uintptr_t ped, int who, double now, const BNFrame &f, bool diag_dump) {
-    const bool want = (((f.amount > 0.f && f.mess_type != BN_MESS_NONE) ||
-                        (f.wet_amount > 0.f && f.wet_type != BN_WET_NONE)) &&
-                       f.intensity > 0.f && (f.flags & BN_FLAG_BONES) != 0 && who == f.who && ped != 0);
+    const bool want_garment = (((f.amount > 0.f && f.mess_type != BN_MESS_NONE) ||
+                                (f.wet_amount > 0.f && f.wet_type != BN_WET_NONE)) &&
+                               f.intensity > 0.f && (f.flags & BN_FLAG_BONES) != 0 && who == f.who && ped != 0);
+    const bool want_action = (f.action_pose > 0.005f && f.action_kind != BN_ACT_NONE && who == f.who && ped != 0);
+    const bool want = want_garment || want_action;
     BnBoneSet *live = g_bnBones.live.load(std::memory_order_acquire);
     if (!want && !live) {
         g_tel.bone_status = 0;
@@ -771,6 +984,9 @@ static void bnBindBones(uintptr_t ped, int who, double now, const BNFrame &f, bo
                                 std::fabs(f.amount - g_boundAmt) > 1e-3f ||
                                 std::fabs(f.wet_amount - g_boundWet) > 1e-3f ||
                                 std::fabs(f.intensity - g_boundInt) > 1e-3f ||
+                                std::fabs(f.action_pose - g_boundActPose) > 1e-3f ||
+                                std::fabs(f.action_pulse - g_boundActPulse) > 1e-2f ||
+                                f.action_kind != g_boundActKind ||
                                 ty != g_boundTypes || fl != g_boundFlags;
     if (!params_changed && now < g_nextBoneBind) return;
     g_nextBoneBind = now + 1.0;
@@ -788,12 +1004,15 @@ static void bnBindBones(uintptr_t ped, int who, double now, const BNFrame &f, bo
     S->skel = s.obj;
     S->slots = s.n;
     S->count = int(s.count);
-    S->amount = want ? f.amount : 0.f;
-    S->wet_amount = want ? f.wet_amount : 0.f;
+    S->amount = want_garment ? f.amount : 0.f;
+    S->wet_amount = want_garment ? f.wet_amount : 0.f;
     S->mess_type = f.mess_type;
     S->wet_type = f.wet_type;
     S->mess_stage = f.mess_stage;
     S->intensity = f.intensity;
+    S->action_pose = want_action ? bn_clampf(f.action_pose, 0.f, 1.f) : 0.f;
+    S->action_kind = want_action ? f.action_kind : BN_ACT_NONE;
+    S->action_pulse = want_action ? bn_clampf(f.action_pulse, -1.f, 1.f) : 0.f;
     S->use_spring = (f.flags & BN_FLAG_SPRING) != 0;
     S->retire = !want;
 
@@ -808,6 +1027,15 @@ static void bnBindBones(uintptr_t ped, int who, double now, const BNFrame &f, bo
     bind_anchor("skel_r_thigh", S->anchor_rthigh_bone, S->anchor_rthigh);
     bind_anchor("gm_l01_c_pelvis_cb", S->anchor_cb_bone, S->anchor_cb);
     bind_anchor("gm_l01_c_pelvis_cf", S->anchor_cf_bone, S->anchor_cf);
+    bind_anchor("skel_root", S->pose_root_bone, S->pose_root);
+    bind_anchor("skel_spine1", S->pose_spine1_bone, S->pose_spine1);
+    const char *leg_names[2][3] = {
+        {"skel_l_thigh", "skel_l_calf", "skel_l_foot"},
+        {"skel_r_thigh", "skel_r_calf", "skel_r_foot"}
+    };
+    for (int k = 0; k < 2; ++k)
+        for (int j = 0; j < 3; ++j)
+            bind_anchor(leg_names[k][j], S->pose_leg_bone[k][j], S->pose_leg[k][j]);
 
     bool taken[2048] = {};
     int bound = 0;
@@ -827,7 +1055,7 @@ static void bnBindBones(uintptr_t ped, int who, double now, const BNFrame &f, bo
         e.slot = sl;
         e.parent = psl >= 0 ? pb : -1;
         e.pslot = psl;
-        e.release = !want;
+        e.release = !want_garment;
         ++bound;
     }
 
@@ -838,7 +1066,7 @@ static void bnBindBones(uintptr_t ped, int who, double now, const BNFrame &f, bo
         g_tel.bone_count = 0;
         return;
     }
-    if (want && bound == 0) {
+    if (want && bound == 0 && !want_action) {
         g_bnBones.live.store(nullptr, std::memory_order_release);
         g_boundPed = 0;
         g_tel.bone_status = -2;
@@ -852,6 +1080,9 @@ static void bnBindBones(uintptr_t ped, int who, double now, const BNFrame &f, bo
     g_boundAmt = f.amount;
     g_boundWet = f.wet_amount;
     g_boundInt = f.intensity;
+    g_boundActPose = f.action_pose;
+    g_boundActPulse = f.action_pulse;
+    g_boundActKind = f.action_kind;
     g_boundTypes = ty;
     g_boundFlags = fl;
     g_tel.bone_status = want ? 1 : 0;
@@ -1412,19 +1643,28 @@ static uint32_t g_morphType = 0xFFFFFFFFu;
 static bool g_morphChecked = false;
 static std::vector<double> g_morphVerts;
 
+/* Custom arbitrary-topology diaper .obj shrinkwrap surfaces (mods/BathroomNeeds/diaper.obj & diaper_messy.obj) */
+static bool g_diaperObjChecked = false;
+static bngarment::CustomObjSurface g_diaperCleanSurf;
+static bngarment::CustomObjSurface g_diaperMessySurf;
+
 static uint32_t g_lastDiagSeq = 0;
 static uint32_t g_lastCmdSeq = 0;
 static bool g_pendingExport = false;
 static bool g_pendingReload = false;
 
-/* Non-blocking Showcase Sweatpants MetaPed equip state machine */
+/* Non-blocking 2-stage MetaPed equip state machine (matches Kerosene wardrobe.cpp) */
 struct BnPendingEquip {
     bool active = false;
+    bool removed = false;
+    int settle = 0;
     uint64_t ped_a = 0, ped_b = 0;
     int who = -1;
     uint32_t item = 0;
+    const char *label = "Pants";
     alignas(16) uint8_t key[16] = {};
     double deadline = 0.0;
+    double next_req = 0.0;
 };
 static BnPendingEquip g_equip{};
 
@@ -1436,6 +1676,31 @@ static bool bnCanWearNative() {
                     nativeExists(kWearNative);
     g_wearCap = ok ? 1 : 0;
     return ok;
+}
+
+static bool bnCanRemoveCats() {
+    if (g_removeCap >= 0) return g_removeCap == 1;
+    const bool ok = bnSigOrDetoured(kRemoveRva, kRemoveSig, sizeof kRemoveSig, 10);
+    g_removeCap = ok ? 1 : 0;
+    return ok;
+}
+
+static bool bnRemoveBottomCats(uintptr_t ped) {
+    if (!ped || !bnCanRemoveCats()) return false;
+    static const uint32_t kBottomCats[] = {
+        0x1D4C528Au, 0xC9A23663u, 0xAED56539u, /* pants / alt / proxy */
+        0x917311A8u, 0x49C12CE0u, 0xF5D208E9u, /* shorts / alt / proxy */
+        0xA0E3AB7Fu, 0xDAB87ACEu, 0xFC364CF7u, /* skirts / alt / proxy */
+        0xE067789Fu, 0xF6DA9DB6u, 0x98647411u  /* dress / alt / proxy */
+    };
+    const BnCatSlice slice{kBottomCats, uint32_t(sizeof(kBottomCats) / sizeof(kBottomCats[0])), 0};
+    __try {
+        reinterpret_cast<RemoveCatsFn>(g_base + kRemoveRva)(uint64_t(ped), &slice, nullptr, 0x1Du);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_removeCap = 0;
+        return false;
+    }
 }
 
 static bool bnBuildItemKey(uintptr_t ped, uint32_t item, uint8_t key[16]) {
@@ -1477,15 +1742,34 @@ static bool bnKeyRequest(const uint8_t key[16]) {
     }
 }
 
-static void bnStepPendingEquip(uint64_t ped_a, uint64_t ped_b, double now) {
+static void bnStepPendingEquip(uintptr_t ped, uint64_t ped_a, uint64_t ped_b, double now) {
     if (!g_equip.active) return;
-    if (now > g_equip.deadline || ped_a != g_equip.ped_a || ped_b != g_equip.ped_b) {
+    if (now > g_equip.deadline || !ped || ped_a != g_equip.ped_a || ped_b != g_equip.ped_b) {
+        bnLog("Bathroom Needs | Equip %s timed out or ped changed.", g_equip.label);
+        bnToast("Could not stream %s in time (try again).", g_equip.label);
         g_equip.active = false;
         return;
     }
     const int res = bnKeyResident(g_equip.key);
     if (res < 0) { g_equip.active = false; return; }
-    if (res == 0) return;
+    if (res == 0) {
+        if (now >= g_equip.next_req) {
+            bnKeyRequest(g_equip.key);
+            g_equip.next_req = now + 0.8;
+        }
+        return;
+    }
+    /* Remove conflicting bottoms first and let MetaPed settle 3 frames, matching Kerosene wardrobe.cpp */
+    if (!g_equip.removed) {
+        bnRemoveBottomCats(ped);
+        g_equip.removed = true;
+        g_equip.settle = 3;
+        return;
+    }
+    if (g_equip.settle > 0) {
+        --g_equip.settle;
+        return;
+    }
 
     uint64_t lo = 0;
     uint32_t hi = 0;
@@ -1497,11 +1781,68 @@ static void bnStepPendingEquip(uint64_t ped_a, uint64_t ped_b, double now) {
     nativePush64(lo);
     nativePush64(uint64_t(hi));
     nativePush64(1);
-    nativeCall();
+    uint64_t *ret = nativeCall();
+    const bool ok = ret && (uint32_t)ret[0] != 0;
     g_equip.active = false;
-    g_meshQuietUntil = now + 2.0;
+    g_meshQuietUntil = now + 1.6;
     g_meshNextScan = 0.0;
-    bnToast("Equipped Showcase Sweatpants (%s)!", g_equip.who == 0 ? "Classic Joggers" : "Terry Sweatpants");
+    if (ok) {
+        bnLog("Bathroom Needs | Equipped %s (item %08X).", g_equip.label, g_equip.item);
+        bnToast("Equipped %s!", g_equip.label);
+    } else {
+        bnLog("Bathroom Needs | Game refused wear native for %s (item %08X).", g_equip.label, g_equip.item);
+        bnToast("Game refused %s on this ped.", g_equip.label);
+    }
+}
+
+static bool bnReadFileText(const wchar_t *path, std::string &out) {
+    out.clear();
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return false;
+    std::fseek(f, 0, SEEK_END);
+    const long sz = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 16 * 1024 * 1024) { std::fclose(f); return false; }
+    out.resize(size_t(sz));
+    const size_t rd = std::fread(out.data(), 1, size_t(sz), f);
+    std::fclose(f);
+    out.resize(rd);
+    return !out.empty();
+}
+
+static void bnLoadDiaperSurfaces(bool announce) {
+    if (g_diaperObjChecked && !announce) return;
+    g_diaperObjChecked = true;
+    g_diaperCleanSurf = bngarment::CustomObjSurface{};
+    g_diaperMessySurf = bngarment::CustomObjSurface{};
+
+    wchar_t dir[1024];
+    if (!bnGetModDataDir(dir)) return;
+    wchar_t p_clean[1200], p_messy[1200];
+    swprintf(p_clean, 1200, L"%ls\\diaper.obj", dir);
+    swprintf(p_messy, 1200, L"%ls\\diaper_messy.obj", dir);
+
+    std::string txt;
+    if (bnReadFileText(p_clean, txt)) {
+        if (bngarment::parse_obj_surface(txt.data(), txt.size(), g_diaperCleanSurf)) {
+            bnLog("Bathroom Needs | Loaded custom diaper.obj (%zu verts, %zu tris).",
+                  g_diaperCleanSurf.vertCount(), g_diaperCleanSurf.triCount());
+        }
+    }
+    if (bnReadFileText(p_messy, txt)) {
+        if (bngarment::parse_obj_surface(txt.data(), txt.size(), g_diaperMessySurf)) {
+            bnLog("Bathroom Needs | Loaded custom diaper_messy.obj (%zu verts, %zu tris).",
+                  g_diaperMessySurf.vertCount(), g_diaperMessySurf.triCount());
+        }
+    }
+    if (announce) {
+        if (!g_diaperCleanSurf.empty() || !g_diaperMessySurf.empty()) {
+            bnToast("Loaded custom diaper.obj (%zu/%zu tris)!",
+                    g_diaperCleanSurf.triCount(), g_diaperMessySurf.triCount());
+        } else {
+            bnToast("Reloaded morphs (drop diaper.obj in mods/BathroomNeeds/ to shrinkwrap).");
+        }
+    }
 }
 
 static bool bnLoadMorphObj(uint64_t piece_id, uint32_t mess_type, uint32_t expected_verts) {
@@ -1840,37 +2181,51 @@ static void bnStandaloneStepInner(uint64_t ped_a, uint64_t ped_b, const BNFrame 
     const uintptr_t ped = (f.who >= 0 && (ped_a | ped_b)) ? bnResolvePed(ped_a, ped_b) : 0;
     const int who = ped ? f.who : -1;
 
-    if (ped) bnStepPendingEquip(ped_a, ped_b, now);
+    if (ped) bnStepPendingEquip(ped, ped_a, ped_b, now);
 
     const bool diag_dump = f.diag_seq != 0 && f.diag_seq != g_lastDiagSeq;
     if (diag_dump) g_lastDiagSeq = f.diag_seq;
 
     if (f.cmd_seq != 0 && f.cmd_seq != g_lastCmdSeq && ped && who >= 0) {
         g_lastCmdSeq = f.cmd_seq;
-        if (f.cmd_code == BN_CMD_EQUIP_HERO) {
-            if (!g_mine.empty()) bnMeshRestoreAll("equip showcase pants");
-            bnTintRestore("equip showcase pants", ped);
-            const uint32_t hero_item = (who == 0) ? 0xBD4DF054u : 0xF5DB24BEu;
-            if (bnCanWearNative() && bnBuildItemKey(ped, hero_item, g_equip.key)) {
+        if (f.cmd_code == BN_CMD_EQUIP_HERO || f.cmd_code == BN_CMD_EQUIP_DIAPER_BASE) {
+            if (!g_mine.empty()) bnMeshRestoreAll("equip showcase bottoms");
+            bnTintRestore("equip showcase bottoms", ped);
+            const bool diaper_base = (f.cmd_code == BN_CMD_EQUIP_DIAPER_BASE);
+            /* Verified 1.0.2.1 catalog items (Kerosene wardrobe_catalog.inc):
+               Sweatpants: Jason 0xBD4DF054 Classic Joggers / Lucia 0xF5DB24BE Terry Sweatpants (Light Gray)
+               White Base: Jason 0xA5EAA271 White Swim Shorts / Lucia 0xB0E525BA White Heather Cycle Shorts */
+            const uint32_t item = diaper_base
+                ? (who == 0 ? 0xA5EAA271u : 0xB0E525BAu)
+                : (who == 0 ? 0xBD4DF054u : 0xF5DB24BEu);
+            const char *lbl = diaper_base
+                ? (who == 0 ? "White Diaper Base (Swim Shorts)" : "White Diaper Base (Cycle Shorts)")
+                : (who == 0 ? "Showcase Sweatpants (Classic Joggers)" : "Showcase Sweatpants (Terry Sweatpants)");
+            if (bnCanWearNative() && bnBuildItemKey(ped, item, g_equip.key)) {
                 g_equip.active = true;
+                g_equip.removed = false;
+                g_equip.settle = 0;
                 g_equip.ped_a = ped_a;
                 g_equip.ped_b = ped_b;
                 g_equip.who = who;
-                g_equip.item = hero_item;
-                g_equip.deadline = now + 6.0;
+                g_equip.item = item;
+                g_equip.label = lbl;
+                g_equip.deadline = now + 8.0;
+                g_equip.next_req = now + 0.8;
                 if (bnKeyResident(g_equip.key) == 0) bnKeyRequest(g_equip.key);
-                bnStepPendingEquip(ped_a, ped_b, now);
-                g_meshQuietUntil = now + 2.0;
+                bnStepPendingEquip(ped, ped_a, ped_b, now);
+                g_meshQuietUntil = now + 1.6;
                 g_meshNextScan = 0.0;
                 return;
             } else {
-                bnToast("Showcase Sweatpants unavailable on this ped/build.");
+                bnToast("%s unavailable on this ped/build.", lbl);
             }
         } else if (f.cmd_code == BN_CMD_EXPORT_OBJ) {
             g_pendingExport = true;
         } else if (f.cmd_code == BN_CMD_RELOAD_MORPH) {
             g_morphChecked = false;
             g_morphVerts.clear();
+            bnLoadDiaperSurfaces(true);
             g_pendingReload = true;
         }
     }
@@ -1904,10 +2259,15 @@ static void bnStandaloneStepInner(uint64_t ped_a, uint64_t ped_b, const BNFrame 
 
     const bool want_mess = f.amount > 0.f && f.mess_type != BN_MESS_NONE;
     const bool want_wet = f.wet_amount > 0.f && f.wet_type != BN_WET_NONE;
+    const bool want_diaper = (f.flags & BN_FLAG_DIAPER_SHELL) != 0;
     bnTintTick(ped, who, want_mess ? f.amount : 0.f, f.mess_type, f.mess_stage,
                want_wet ? f.wet_amount : 0.f, f.wet_type, f.intensity, f.flags, diag_dump);
 
-    const bool want_mesh = (want_mess || want_wet) && f.intensity > 0.f && (f.flags & BN_FLAG_MESH) != 0;
+    if (!g_diaperObjChecked && (want_diaper || want_mess || want_wet))
+        bnLoadDiaperSurfaces(false);
+
+    const bool has_diaper_obj = !g_diaperCleanSurf.empty() || !g_diaperMessySurf.empty();
+    const bool want_mesh = (want_mess || want_wet || want_diaper) && f.intensity > 0.f && (f.flags & BN_FLAG_MESH) != 0;
     const bool may_widen = (f.flags & BN_FLAG_WIDEN_BOX) != 0;
     const bool want_export = g_pendingExport;
     const bool force_reapply = g_pendingReload;
@@ -2020,18 +2380,24 @@ static void bnStandaloneStepInner(uint64_t ped_a, uint64_t ped_b, const BNFrame 
     const int w_step = want_wet ? std::max(1, int(std::lround(double(f.wet_amount) * double(f.intensity) * 20.0))) : 0;
     const int sig = (m_step & 0xFF) | ((w_step & 0xFF) << 8) |
                     ((int(f.mess_type) & 3) << 16) | ((int(f.wet_type) & 3) << 18) |
-                    ((int(f.mess_stage) & 3) << 20);
+                    ((int(f.mess_stage) & 3) << 20) | ((want_diaper ? 1 : 0) << 22) |
+                    ((has_diaper_obj ? 1 : 0) << 23);
     if (target->applied_step == sig && target->applied_widen == may_widen && !diag_dump && !force_reapply) {
         const bool morph_match = want_mess && g_morphPieceId == target->id && g_morphType == f.mess_type &&
                                  g_morphVerts.size() == size_t(target->lods[0].n) * 3;
-        g_tel.mesh_status = morph_match ? 2 : 1;
+        g_tel.mesh_status = morph_match ? 2 : (has_diaper_obj ? 3 : 1);
         return;
     }
 
     const bool has_morph = want_mess && bnLoadMorphObj(target->id, f.mess_type, target->lods[0].n);
+    const bngarment::CustomObjSurface *surf_ptr = nullptr;
+    if (want_mess && !g_diaperMessySurf.empty()) surf_ptr = &g_diaperMessySurf;
+    else if (!g_diaperCleanSurf.empty()) surf_ptr = &g_diaperCleanSurf;
+    else if (!g_diaperMessySurf.empty() && want_diaper) surf_ptr = &g_diaperMessySurf;
+
     const int rear_hint = g_bnRearSign.load(std::memory_order_relaxed);
     uint32_t done = 0, moved0 = 0, clamped0 = 0;
-    bool used_morph0 = false;
+    bool used_morph0 = false, used_surf0 = false;
 
     for (size_t li = 0; li < target->lods.size(); ++li) {
         BnMeshLod &L = target->lods[li];
@@ -2042,7 +2408,8 @@ static void bnStandaloneStepInner(uint64_t ped_a, uint64_t ped_b, const BNFrame 
         if (!bngarment::build_mesh_words(L.orig_hdr, L.orig,
                                          want_mess ? f.amount : 0.f, f.mess_type, f.mess_stage,
                                          want_wet ? f.wet_amount : 0.f, f.wet_type,
-                                         f.intensity, may_widen, words, hdr, st, morph_ptr, rear_hint)) {
+                                         f.intensity, may_widen, words, hdr, st, morph_ptr, rear_hint,
+                                         want_diaper, surf_ptr)) {
             if (L.mine) bnPutLod(L, L.orig, L.orig_hdr, "lod zeroed");
             continue;
         }
@@ -2052,12 +2419,13 @@ static void bnStandaloneStepInner(uint64_t ped_a, uint64_t ped_b, const BNFrame 
                 moved0 = st.moved;
                 clamped0 = st.clamped;
                 used_morph0 = st.used_custom_morph;
+                used_surf0 = st.used_custom_surface;
             }
         }
     }
     target->applied_step = done ? sig : -1;
     target->applied_widen = may_widen;
-    g_tel.mesh_status = done ? (used_morph0 ? 2 : 1) : -3;
+    g_tel.mesh_status = done ? (used_morph0 ? 2 : used_surf0 ? 3 : 1) : -3;
     g_tel.mesh_lods = done;
     g_tel.mesh_verts_moved = moved0;
     g_tel.mesh_verts_clamped = clamped0;
@@ -2085,6 +2453,9 @@ static void bnShutdownInner(int process_exit) {
         g_lost.clear();
         g_morphVerts.clear();
         g_morphChecked = false;
+        g_diaperCleanSurf = bngarment::CustomObjSurface{};
+        g_diaperMessySurf = bngarment::CustomObjSurface{};
+        g_diaperObjChecked = false;
         g_equip.active = false;
     } catch (...) {
     }
@@ -2112,6 +2483,10 @@ int bn_local_garment_step(uint64_t ped_a, uint64_t ped_b, const BNFrame *frame,
     return 1;
 }
 
+int bn_local_garment_busy(void) {
+    return g_equip.active ? 1 : 0;
+}
+
 void bn_local_garment_clear(uint64_t wall_ms) {
     BNFrame blank{};
     blank.who = -1;
@@ -2136,6 +2511,7 @@ int bn_local_garment_step(uint64_t ped_a, uint64_t ped_b, const BNFrame *frame,
     if (tel_out) memset(tel_out, 0, sizeof *tel_out);
     return 0;
 }
+int bn_local_garment_busy(void) { return 0; }
 void bn_local_garment_clear(uint64_t wall_ms) { (void)wall_ms; }
 void bn_local_garment_shutdown(int process_exit) { (void)process_exit; }
 }

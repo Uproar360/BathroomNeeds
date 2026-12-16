@@ -1295,23 +1295,70 @@ static void bnBuildGarmentPieces(const std::vector<BnMeshCand>& cands, std::vect
 }
 
 static bool g_bnRealGap = false;
+static bool g_bnDiaperObjChecked = false;
+static bngarment::CustomObjSurface g_bnDiaperCleanSurf;
+static bngarment::CustomObjSurface g_bnDiaperMessySurf;
+
+static bool bnReadFileTextKero(const wchar_t* path, std::string& out) {
+    out.clear();
+    FILE* f = _wfopen(path, L"rb");
+    if (!f) return false;
+    std::fseek(f, 0, SEEK_END);
+    const long sz = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 16 * 1024 * 1024) { std::fclose(f); return false; }
+    out.resize(size_t(sz));
+    const size_t rd = std::fread(out.data(), 1, size_t(sz), f);
+    std::fclose(f);
+    out.resize(rd);
+    return !out.empty();
+}
+
+static void bnLoadDiaperSurfacesKero(bool announce) {
+    if (g_bnDiaperObjChecked && !announce) return;
+    g_bnDiaperObjChecked = true;
+    g_bnDiaperCleanSurf = bngarment::CustomObjSurface{};
+    g_bnDiaperMessySurf = bngarment::CustomObjSurface{};
+
+    wchar_t dir[1024];
+    if (!bnGetModDataDir(dir)) return;
+    wchar_t p_clean[1200], p_messy[1200];
+    swprintf(p_clean, 1200, L"%ls\\diaper.obj", dir);
+    swprintf(p_messy, 1200, L"%ls\\diaper_messy.obj", dir);
+
+    std::string txt;
+    if (bnReadFileTextKero(p_clean, txt))
+        bngarment::parse_obj_surface(txt.data(), txt.size(), g_bnDiaperCleanSurf);
+    if (bnReadFileTextKero(p_messy, txt))
+        bngarment::parse_obj_surface(txt.data(), txt.size(), g_bnDiaperMessySurf);
+    if (announce) {
+        if (!g_bnDiaperCleanSurf.empty() || !g_bnDiaperMessySurf.empty())
+            util::toast("Loaded custom diaper.obj (%zu/%zu tris)!",
+                        g_bnDiaperCleanSurf.triCount(), g_bnDiaperMessySurf.triCount());
+        else
+            util::toast("Reloaded morphs (drop diaper.obj in mods/BathroomNeeds/ to shrinkwrap).");
+    }
+}
 
 static void bnMeshTick(uintptr_t ped, int who, double now, float amount, float intensity, uint32_t flags, bool diag_dump) {
-    // Handle one-shot commands from BathroomNeeds.asi (Equip Showcase Sweatpants / Export .obj / Reload Morph)
+    // Handle one-shot commands from BathroomNeeds.asi (Equip Sweatpants / White Diaper Base / Export .obj / Reload Morph)
     const uint32_t cseq = g_bnRx.cmdSeq();
     if (cseq && cseq != g_bnLastCmdSeq && ped && who >= 0) {
         g_bnLastCmdSeq = cseq;
         const uint32_t code = g_bnRx.cmdCode();
-        if (code == BN_CMD_EQUIP_HERO) {
-            if (!g_bnMine.empty()) bnMeshRestoreAll("equip showcase pants");
-            bnTintRestore("equip showcase pants", ped);
-            // Verified 1.0.2.1 catalog items (Kerosene wardrobe_catalog.inc):
-            // Jason: 0xBD4DF054 Classic Joggers (Light Gray Heather Melange)
-            // Lucia: 0xF5DB24BE Terry Sweatpants (Light Gray Heather Melange)
-            const uint32_t hero_item = (who == JASON) ? 0xBD4DF054u : 0xF5DB24BEu;
-            wardrobe::wearItem(game::me(), hero_item);
-            util::log("bn6 hero: equipping showcase light-gray sweatpants %08X for %s", hero_item, who == JASON ? "Jason" : "Lucia");
-            util::toast("Equipping Showcase Sweatpants (%s)...", who == JASON ? "Classic Joggers" : "Terry Sweatpants");
+        if (code == BN_CMD_EQUIP_HERO || code == BN_CMD_EQUIP_DIAPER_BASE) {
+            if (!g_bnMine.empty()) bnMeshRestoreAll("equip showcase bottoms");
+            bnTintRestore("equip showcase bottoms", ped);
+            const bool diaper_base = (code == BN_CMD_EQUIP_DIAPER_BASE);
+            const uint32_t item = diaper_base
+                ? (who == JASON ? 0xA5EAA271u : 0xB0E525BAu)
+                : (who == JASON ? 0xBD4DF054u : 0xF5DB24BEu);
+            const char* lbl = diaper_base
+                ? (who == JASON ? "White Diaper Base (Swim Shorts)" : "White Diaper Base (Cycle Shorts)")
+                : (who == JASON ? "Showcase Sweatpants (Classic Joggers)" : "Showcase Sweatpants (Terry Sweatpants)");
+            wardrobe::wearItem(game::me(), item);
+            util::log("bn6 equip: equipping %s (%08X) for %s", lbl, item, who == JASON ? "Jason" : "Lucia");
+            util::toast("Equipping %s...", lbl);
             g_bnMeshQuietUntil = now + 2.0;
             g_bnMeshNextScan = 0.0;
             return;
@@ -1320,6 +1367,7 @@ static void bnMeshTick(uintptr_t ped, int who, double now, float amount, float i
         } else if (code == BN_CMD_RELOAD_MORPH) {
             g_bnMorphChecked = false;
             g_bnMorphVerts.clear();
+            bnLoadDiaperSurfacesKero(true);
             g_bnPendingReload = true;
             util::log("bn6 morph: reload requested");
         }
@@ -1355,7 +1403,11 @@ static void bnMeshTick(uintptr_t ped, int who, double now, float amount, float i
     const uint32_t mess_stage = g_bnRx.messStage();
     const bool want_mess = amount > 0.f && mess_type != BN_MESS_NONE;
     const bool want_wet = wet_amount > 0.f && wet_type != BN_WET_NONE;
-    const bool want = (want_mess || want_wet) && intensity > 0.f && (flags & BN_FLAG_MESH) != 0;
+    const bool want_diaper = (flags & BN_FLAG_DIAPER_SHELL) != 0;
+    if (!g_bnDiaperObjChecked && (want_diaper || want_mess || want_wet))
+        bnLoadDiaperSurfacesKero(false);
+    const bool has_diaper_obj = !g_bnDiaperCleanSurf.empty() || !g_bnDiaperMessySurf.empty();
+    const bool want = (want_mess || want_wet || want_diaper) && intensity > 0.f && (flags & BN_FLAG_MESH) != 0;
     const bool may_widen = (flags & BN_FLAG_WIDEN_BOX) != 0;
     const bool want_export = g_bnPendingExport;
     const bool force_reapply = g_bnPendingReload;
@@ -1471,20 +1523,25 @@ static void bnMeshTick(uintptr_t ped, int who, double now, float amount, float i
     const int w_step = want_wet ? std::max(1, int(std::lround(double(wet_amount) * double(intensity) * 20.0))) : 0;
     const int sig = (m_step & 0xFF) | ((w_step & 0xFF) << 8) |
                     ((int(mess_type) & 3) << 16) | ((int(wet_type) & 3) << 18) |
-                    ((int(mess_stage) & 3) << 20);
+                    ((int(mess_stage) & 3) << 20) | ((want_diaper ? 1 : 0) << 22) |
+                    ((has_diaper_obj ? 1 : 0) << 23);
     if (target->applied_step == sig && target->applied_widen == may_widen && !diag_dump && !force_reapply) {
         const bool morph_match = want_mess && g_bnMorphPieceId == target->id && g_bnMorphType == mess_type &&
                                  g_bnMorphVerts.size() == size_t(target->lods[0].n) * 3;
-        g_bnTel.mesh_status = morph_match ? 2 : 1;
+        g_bnTel.mesh_status = morph_match ? 2 : (has_diaper_obj ? 3 : 1);
         return;
     }
 
     const bool has_morph = want_mess && bnLoadMorphObj(target->id, mess_type, target->lods[0].n);
+    const bngarment::CustomObjSurface* surf_ptr = nullptr;
+    if (want_mess && !g_bnDiaperMessySurf.empty()) surf_ptr = &g_bnDiaperMessySurf;
+    else if (!g_bnDiaperCleanSurf.empty()) surf_ptr = &g_bnDiaperCleanSurf;
+    else if (!g_bnDiaperMessySurf.empty() && want_diaper) surf_ptr = &g_bnDiaperMessySurf;
 
     const int rear_hint = g_bnRearSign.load(std::memory_order_relaxed);
     uint32_t done = 0, moved0 = 0, clamped0 = 0;
     float max_mm = 0.f;
-    bool widened_any = false, used_morph0 = false;
+    bool widened_any = false, used_morph0 = false, used_surf0 = false;
     for (size_t li = 0; li < target->lods.size(); ++li) {
         BnMeshLod& L = target->lods[li];
         std::vector<uint64_t> words;
@@ -1494,7 +1551,8 @@ static void bnMeshTick(uintptr_t ped, int who, double now, float amount, float i
         if (!bngarment::build_mesh_words(L.orig_hdr, L.orig,
                                          want_mess ? amount : 0.f, mess_type, mess_stage,
                                          want_wet ? wet_amount : 0.f, wet_type,
-                                         intensity, may_widen, words, hdr, st, morph_ptr, rear_hint)) {
+                                         intensity, may_widen, words, hdr, st, morph_ptr, rear_hint,
+                                         want_diaper, surf_ptr)) {
             if (L.mine) bnPutLod(L, L.orig, L.orig_hdr, "lod zeroed");
             continue;
         }
@@ -1505,22 +1563,23 @@ static void bnMeshTick(uintptr_t ped, int who, double now, float amount, float i
                 clamped0 = st.clamped;
                 max_mm = st.max_disp * 1000.f;
                 used_morph0 = st.used_custom_morph;
+                used_surf0 = st.used_custom_surface;
             }
             widened_any = widened_any || st.box_widened;
         }
     }
     target->applied_step = done ? sig : -1;
     target->applied_widen = may_widen;
-    g_bnTel.mesh_status = done ? (used_morph0 ? 2 : 1) : -3;
+    g_bnTel.mesh_status = done ? (used_morph0 ? 2 : used_surf0 ? 3 : 1) : -3;
     g_bnTel.mesh_lods = done;
     g_bnTel.mesh_verts_moved = moved0;
     g_bnTel.mesh_verts_clamped = clamped0;
     g_bnTel.mesh_piece_id = target->id;
 
     if (diag_dump || (flags & BN_FLAG_DIAG)) {
-        util::log("bn6 mesh: applied piece %016llX (%u/%zu LODs) mtype=%u(st=%u) wtype=%u moved=%u clamped=%u max=%.1fmm widen=%d morph=%d",
+        util::log("bn6 mesh: applied piece %016llX (%u/%zu LODs) mtype=%u(st=%u) wtype=%u moved=%u clamped=%u max=%.1fmm widen=%d morph=%d surf=%d",
                   static_cast<unsigned long long>(target->id), done, target->lods.size(),
-                  mess_type, mess_stage, wet_type, moved0, clamped0, max_mm, int(widened_any), int(used_morph0));
+                  mess_type, mess_stage, wet_type, moved0, clamped0, max_mm, int(widened_any), int(used_morph0), int(used_surf0));
     }
 }
 
@@ -1548,7 +1607,8 @@ static bool bnHasLiveBones() {
 static bool bnWantsAny() {
     return (g_bnRx.cmdSeq() != 0 && g_bnRx.cmdSeq() != g_bnLastCmdSeq) ||
            g_bnPendingExport || g_bnPendingReload ||
-           (g_bnRx.frame.who >= 0 && (g_bnRx.frame.amount > 0.f || g_bnRx.frame.wet_amount > 0.f) &&
+           (g_bnRx.frame.who >= 0 &&
+            (g_bnRx.frame.amount > 0.f || g_bnRx.frame.wet_amount > 0.f || g_bnRx.diaperShell()) &&
             g_bnRx.frame.intensity > 0.f && (g_bnRx.frame.flags & (BN_FLAG_BONES | BN_FLAG_MESH | BN_FLAG_TINT)) != 0);
 }
 static bool bnHasAnyApplied() {
@@ -1654,6 +1714,9 @@ static void bnGarmentOffInner(bool close_ipc) {
         g_bnLost.clear();
         g_bnMorphChecked = false;
         g_bnMorphVerts.clear();
+        g_bnDiaperObjChecked = false;
+        g_bnDiaperCleanSurf = bngarment::CustomObjSurface{};
+        g_bnDiaperMessySurf = bngarment::CustomObjSurface{};
         g_bnMeshQuietUntil = 0.0;
         g_bnMeshNextScan = 0.0;
         g_bnMeshPed = 0;

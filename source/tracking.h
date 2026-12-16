@@ -20,6 +20,7 @@ void tracking_reset(void);
 void observe(Sample *p,Ref ped,const Needs *s,Action action,bool gameplay);
 void visual_set_ped(uint64_t a, uint64_t b);
 int visual_write(const BNFrame *frame, BNTelemetry *tel);
+bool visual_busy(void);
 void clothes_clear(uint64_t now);
 void clothes_clear_debuff(void);
 void clothes_init(const Config *cfg);
@@ -32,4 +33,5 @@ void react_sample(const Needs *s,Ref ped,bool hide,bool menu,bool preview);
 void draw_subtitle(const Needs *s);
 bool play_foley(unsigned variant);
 bool play_foley_named(const char *prefix, unsigned variant);
+bool play_foley_force(const char *prefix, unsigned variant);
 #endif

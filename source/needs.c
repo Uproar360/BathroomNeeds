@@ -495,8 +495,9 @@ static bool is_session_action(Action a) {
     return a==TOGGLE_HUD || a==PAUSE_SIM || a==HIDE_METERS || a==SHAPE_DOWN || a==SHAPE_UP ||
            a==VISUAL_STATUS || a==TOGGLE_MESH || a==TOGGLE_BONES || a==TOGGLE_SPRING ||
            a==TOGGLE_WIDEN_BOX || a==TOGGLE_PANTS_TINT || a==TOGGLE_LOWER_DIRT ||
-           a==DIAG_DUMP || a==CYCLE_MESS_TYPE || a==CYCLE_WET_TYPE || a==CLEAR_PREVIEW ||
-           a==INSTANT_CLEAN || a==EQUIP_HERO_PANTS || a==EXPORT_PANTS_OBJ || a==RELOAD_MORPH ||
+           a==TOGGLE_DIAPER_MODE || a==DIAG_DUMP || a==CYCLE_MESS_TYPE || a==CYCLE_WET_TYPE ||
+           a==CLEAR_PREVIEW || a==INSTANT_CLEAN || a==EQUIP_HERO_PANTS ||
+           a==EQUIP_DIAPER_BASE || a==EXPORT_PANTS_OBJ || a==RELOAD_MORPH ||
            a==CYCLE_HUD_POS || a==TOGGLE_SCREEN_SPLAT || a==TOGGLE_DEBUFF || a==TOGGLE_MINIGAME;
 }
 
@@ -585,6 +586,12 @@ void needs_step(Needs *s, Sample p, Action button) {
         s->cmd_seq++;
         message(s,"Putting on Showcase Sweatpants (Light Gray Heather)...");
     }
+    if (button==EQUIP_DIAPER_BASE) {
+        clear_preview_state(s);
+        s->cmd_code=BN_CMD_EQUIP_DIAPER_BASE;
+        s->cmd_seq++;
+        message(s,"Putting on White Diaper Base bottoms...");
+    }
     if (button==EXPORT_PANTS_OBJ) {
         s->cmd_code=BN_CMD_EXPORT_OBJ;
         s->cmd_seq++;
@@ -593,7 +600,7 @@ void needs_step(Needs *s, Sample p, Action button) {
     if (button==RELOAD_MORPH) {
         s->cmd_code=BN_CMD_RELOAD_MORPH;
         s->cmd_seq++;
-        message(s,"Reloading custom Blender pants_morph_*.obj (if present)...");
+        message(s,"Reloading custom .OBJ morph / diaper.obj...");
     }
     if (button==CYCLE_HUD_POS) {
         static const char *const places[]={"Below Health & Stamina","Beside Health & Stamina","Above Minimap"};
@@ -646,7 +653,7 @@ void needs_step(Needs *s, Sample p, Action button) {
     }
     if (button==TOGGLE_BONES) {
         s->cfg.garment_bones=!s->cfg.garment_bones;
-        message(s,s->cfg.garment_bones ? "Garment bone droop & sway: ON" : "Garment bone droop & sway: OFF");
+        message(s,s->cfg.garment_bones ? "Garment bone droop & strain pose: ON" : "Garment bone droop & strain pose: OFF");
     }
     if (button==TOGGLE_SPRING) {
         s->cfg.garment_spring=!s->cfg.garment_spring;
@@ -663,6 +670,10 @@ void needs_step(Needs *s, Sample p, Action button) {
     if (button==TOGGLE_LOWER_DIRT) {
         s->cfg.lower_dirt_zone=!s->cfg.lower_dirt_zone;
         message(s,s->cfg.lower_dirt_zone ? "[Exp] Lower-zone darkening: ON" : "[Exp] Lower-zone darkening: OFF");
+    }
+    if (button==TOGGLE_DIAPER_MODE) {
+        s->cfg.diaper_mode=!s->cfg.diaper_mode;
+        message(s,s->cfg.diaper_mode ? "Diaper Shell / diaper.obj mode: ON" : "Diaper Shell / diaper.obj mode: OFF");
     }
     if (button==DIAG_DUMP) {
         s->diag_seq++;

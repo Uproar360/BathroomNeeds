@@ -1,72 +1,72 @@
 ========================================================================
-  BATHROOM NEEDS 0.7.0  —  Standalone Stock-Kerosene Edition
+  BATHROOM NEEDS 0.8.0  —  Diaper .OBJ, Physical Foley & Going Animations
   For GTA VI (Xbox Series build 1.0.2.1) on LARP 1.3.0 / ViceHook / Kerosene
 ========================================================================
 
-Welcome to Bathroom Needs 0.7.0!
+Welcome to Bathroom Needs 0.8.0!
 
-What's New in 0.7.0
+What's New in 0.8.0
 -------------------
 
-1. Works Natively With NORMAL Stock Kerosene.asi (No Custom Kerosene Needed!)
-   * Built-in standalone 1.0.2.1 garment runtime inside mods\BathroomNeeds.asi!
-     Just drop BathroomNeeds.asi + BathroomNeeds.ini + BathroomNeeds\ into your
-     mods folder right next to your normal stock Kerosene.asi — NO replacing
-     Kerosene.asi required!
-   * Full 34-row menu registers automatically under Kerosene -> Addons ->
-     Bathroom Needs (standard Kerosene Addon ABI v1).
-   * Runs ALL visual features natively:
-     - 0x4042 3D pants vertex sculpting (2-pass Cheek-Hiding Envelope Bridge +
-       Omogatari-inspired low-slung weighted pouch + wet thigh cling + optional
-       Blender .obj export & live morph loader)
-     - 0x4D36F0 pants-only per-garment material darkening (Routes 0/1/2 — keeps
-       shirt, hair, face, and skin 100% dry; zero PED::*WETNESS*, zero ReShade)
-     - Localized 10-bone gm_l01_* garment pose + weighted walking sway
-       (automatically yields if stock Kerosene's Body Shape pose hook is active
-       so the two mods never fight or crash!)
-     - One-click Showcase Sweatpants (Jason 0xBD4DF054 / Lucia 0xF5DB24BE)
-   * Timed bowel preview moved from Alt+Home to Alt+6 so stock Kerosene's
-     Spooner Mode hotkey (Home) is never triggered accidentally.
-   * (Optional Shape\Kerosene.asi is still included if you ever want Kerosene's
-     Body Shape pose features AND Bathroom Needs garment bones simultaneously.)
+1. Fixed Showcase Sweatpants + New 1-Click "White Diaper Base" Outfit
+   * Fixed the standalone MetaPed equip pipeline so "Equip Showcase Sweatpants"
+     (Jason Classic Joggers 0xBD4DF054 / Lucia Terry Sweatpants 0xF5DB24BE) now
+     properly removes conflicting bottoms (0x027AB720), streams the asset, and
+     equips reliably with normal stock Kerosene!
+   * Added 1-click "Equip White Diaper Base" right in Kerosene -> Addons ->
+     Bathroom Needs: equips smooth full-coverage white shorts (Lucia White
+     Cycle Shorts 0xB0E525BA / Jason White Swim Shorts 0xA5EAA271) — ideal
+     for Diaper Shell Mode or wrapping a custom diaper.obj!
 
-2. All AI Voice Lines Removed
-   * Removed all 84 Kokoro AI TTS voice WAVs and voice playback code.
-   * Keeps the 14 realistic 44.1 kHz organic foley WAVs (cloth-muffled pink-noise
-     & water-droplet foley in mods\BathroomNeeds\voices\), clean text reaction
-     captions (ReactionSubtitles=1), and verified GTA VI Stand scenario animations.
+2. Import ANY Custom Diaper .OBJ Model + Built-In Diaper Shell Mode
+   * Universal Arbitrary-Topology .OBJ Shrinkwrap: drop ANY 3D diaper model
+     (any vertex count, triangles or quads!) into:
+       mods\BathroomNeeds\diaper.obj        (clean/base diaper shell)
+       mods\BathroomNeeds\diaper_messy.obj  (optional loaded/messy shell)
+     and toggle "Toggle Diaper Shell / diaper.obj mode" (or set DiaperMode=1
+     in BathroomNeeds.ini) or click "Reload custom .OBJ morph / diaper.obj".
+     The engine auto-aligns your .obj to the character's pelvis/crotch and
+     wraps the live GTA VI 0x4042 garment vertices onto it while keeping 100%
+     valid GTA VI skeleton skinning and zero GPU crashes!
+   * Built-In Diaper Shell Mode (works out of the box without any .obj):
+     sculpts a thick, seamless padded diaper silhouette (puffed front panel,
+     erased buttcrack, thick between-the-legs pad) even while clean, and
+     swells/sags heavier when wet or messy!
+   * Strengthened the 2-pass Cheek-Hiding Envelope Bridge and warmer earthy-
+     brown pants-only darkening so white/light bottoms show visible stains.
 
-3. Long-Session Slower Meter Buildup
-   * Bladder now takes 120 active minutes (2 hours) from 0% -> 100% by default
-     (configurable 1..1440 minutes in BathroomNeeds.ini).
-   * Bowels now take 300 active minutes (5 hours) from 0% -> 100% by default
-     (configurable 1..1440 minutes in BathroomNeeds.ini).
-   * Food and drink gains are scaled proportionally for realistic multi-hour
-     free-roam sessions without spamming restroom trips.
+3. 24 Physically-Modeled 44.1 kHz Foley Sounds Across All Gameplay
+   * Replaced faint muffled noise with clear, audible physical acoustics
+     (zero AI voice lines, zero 8-bit buzzers):
+     - Bowel accidents (accident_heavy/bulky/loose): nonlinear low-frequency
+       pressure-flutter bursts, wet squelch formant sweeps & fabric stretch.
+     - Wetting accidents (wet_leak/full/drench): pressurized stream, cloth
+       saturation, and lively puddle splash/drip transients.
+     - Stomach gurgles (grumble1..2.wav): plays at 50%/80%/100% desperation &
+       Hold-It cramps!
+     - Restroom audio: porcelain bowl pee (toilet_pee1..2.wav), two-stage
+       toilet flush on completion (flush1..2.wav), and sink faucet (wash1..2.wav).
+     - Walking feedback: subtle wet/loaded squelch (squish1..2.wav) while
+       walking stained.
+   * Fixed audio blocking so accident & toilet sounds force-play immediately
+     without being silently muted by ambient NPC chatter.
 
-4. Escalating 50% / 80% Desperation Tiers & Active 100% "HOLD IT!" Minigame
-   * 50% (Getting full): early urgency cue, HUD wakes up with nearest restroom
-     direction, mild stamina drain bump (1.12x), subtle restless idle.
-   * 80% (Desperate!): serious urgency — pulsing screen-edge warning, slower
-     movement (-7% to -12%) & faster stamina drain (1.35x-1.45x), stressed/ill
-     animations, and periodic cramp camera jolts every 11-16 seconds!
-   * 100% ("HOLD IT!" Timing Minigame): very distracting crisis! A live 60 FPS
-     timing bar pops up at bottom-center while control stability drains and
-     cramp jolts shake the camera:
-     - Tap H (configurable HoldKey=72) while the moving cursor is inside the
-       green HOLD ZONE to recover control and buy precious seconds to reach a
-       restroom! Each wave gets slightly faster and tighter so you can't hold
-       it forever.
-     - Missing outside the green zone drops stability sharply with a camera jolt.
-     - Reaching 0% control triggers an accident immediately!
-     - Pauses cleanly whenever Kerosene's menu is open or during cutscenes, and
-       can be toggled on/off anytime in Kerosene -> Addons -> Bathroom Needs.
+4. Realistic "Actually Going" Animations & Procedural Squat/Strain Posture
+   * Uses verified GTA VI 1.0.2.1 Group 12 Squat scenarios (0x14EF9BBA /
+     0x42ABB12B) for bowel & female wetting accidents, Pee (Male) (0xA1FE7ED0)
+     for Jason wetting, and seated/hunched scenarios (0x48C38544 / 0xCF24DD08)
+     for toilet visits!
+   * Built-in real-time procedural Going/Strain Pose (on 0x04DA5740 with
+     foot-planted 2-bone leg IK): bends both knees with feet planted, hunches
+     the torso forward, and pulses rhythmically with pushing contractions even
+     if a scenario is interrupted — plus brief involuntary halt during the
+     peak 3-second release!
 
-5. Stability & Crash-Safety Hardening
-   * Full code audit completed across both C11 plugin & C++17 garment runtime:
-     fixed stale-pointer tint restoration, bone pose-thread data race, fitPose
-     interaction, DllMain unload ordering, atomic hotkey synchronization,
-     menu-open hotkey blocking, and paused character Instant Clean targeting.
+5. Everything From 0.7.0 Included
+   * Works natively with NORMAL stock Kerosene.asi (36-row ABI v1 menu).
+   * Long-session meters (Bladder 120m / Bowels 300m) + 50%/80%/100%
+     desperation tiers + active 100% "HOLD IT! [H]" timing minigame.
+   * Zero ReShade, zero PED::*WETNESS*, zero body-fat inflation, 100% reversible.
 
 
 How to Install (30 Seconds — Works With Normal Stock Kerosene!)
@@ -79,7 +79,8 @@ How to Install (30 Seconds — Works With Normal Stock Kerosene!)
      - mods\BathroomNeeds.asi
      - mods\BathroomNeeds.ini
      - mods\BathroomNeeds\fx\      (splat_yellow.png & splat_brown.png)
-     - mods\BathroomNeeds\voices\  (14 realistic 44.1 kHz organic foley WAVs)
+     - mods\BathroomNeeds\voices\  (24 realistic 44.1 kHz physical foley WAVs)
+   (Optional: drop your own diaper.obj / diaper_messy.obj in mods\BathroomNeeds\!)
    Your existing BathroomNeeds.v2.state stays 100% compatible.
 4. Leave Shape/, source/, tests/, and scripts/ outside your live mods folder.
    (Only swap in Shape\Kerosene.asi if you specifically use Kerosene's Body

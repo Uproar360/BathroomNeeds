@@ -29,16 +29,16 @@ jobs:
       - name: Run all 3 offline test suites, build both .asi plugins & package ZIP
         env:
           KEROSENE_SRC: /tmp/Kerosene
-          DIST_ZIP: dist/BathroomNeeds-LARP-0.7.0.zip
+          DIST_ZIP: dist/BathroomNeeds-LARP-0.8.0.zip
         run: |
           chmod +x scripts/build.sh
           ./scripts/build.sh all
 
-      - name: Upload ready-to-install BathroomNeeds-LARP-0.7.0.zip
+      - name: Upload ready-to-install BathroomNeeds-LARP-0.8.0.zip
         uses: actions/upload-artifact@v4
         with:
-          name: BathroomNeeds-LARP-0.7.0
-          path: dist/BathroomNeeds-LARP-0.7.0.zip
+          name: BathroomNeeds-LARP-0.8.0
+          path: dist/BathroomNeeds-LARP-0.8.0.zip
           retention-days: 30
 
       - name: Publish GitHub Release on version tag
@@ -48,9 +48,9 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/BathroomNeeds-LARP-0.7.0.zip --clobber
+            gh release upload "$TAG" dist/BathroomNeeds-LARP-0.8.0.zip --clobber
           else
-            gh release create "$TAG" dist/BathroomNeeds-LARP-0.7.0.zip \
-              --title "Bathroom Needs ${TAG#v} — Stock Kerosene Edition" \
+            gh release create "$TAG" dist/BathroomNeeds-LARP-0.8.0.zip \
+              --title "Bathroom Needs ${TAG#v} — Diaper OBJ, Realistic Foley & Animations" \
               --generate-notes
           fi

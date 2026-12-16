@@ -14,6 +14,7 @@ extern "C" {
    Returns 1 if running on verified GTA VI 1.0.2.1, 0 if unsupported/unavailable. */
 int bn_local_garment_step(uint64_t ped_a, uint64_t ped_b, const BNFrame *frame,
                           uint64_t wall_ms, BNTelemetry *tel_out);
+int bn_local_garment_busy(void);
 void bn_local_garment_clear(uint64_t wall_ms);
 void bn_local_garment_shutdown(int process_exit);
 

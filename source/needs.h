@@ -14,9 +14,9 @@ typedef enum {
     NO_ACTION, MARK, USE_BOTH, USE_BLADDER, TOGGLE_HUD, PAUSE_SIM, ACCIDENT,
     LOG_MEAL, LOG_DRINK, PREVIEW, SHAPE_DOWN, SHAPE_UP, HIDE_METERS, PREVIEW_WET, VISUAL_STATUS,
     TOGGLE_PREVIEW, CLEAR_PREVIEW, INSTANT_CLEAN, ACCIDENT_WET, CYCLE_MESS_TYPE, CYCLE_WET_TYPE,
-    EQUIP_HERO_PANTS, EXPORT_PANTS_OBJ, RELOAD_MORPH,
+    EQUIP_HERO_PANTS, EQUIP_DIAPER_BASE, EXPORT_PANTS_OBJ, RELOAD_MORPH,
     TOGGLE_MESH, TOGGLE_BONES, TOGGLE_SPRING, TOGGLE_WIDEN_BOX,
-    TOGGLE_PANTS_TINT, TOGGLE_LOWER_DIRT, DIAG_DUMP,
+    TOGGLE_PANTS_TINT, TOGGLE_LOWER_DIRT, TOGGLE_DIAPER_MODE, DIAG_DUMP,
     CYCLE_HUD_POS, TOGGLE_SCREEN_SPLAT, TOGGLE_DEBUFF,
     TOGGLE_MINIGAME, HOLD_TAP
 } Action;
@@ -55,6 +55,7 @@ typedef struct {
     bool mesh_widen_box;      /* Expand pants quantization header box for bold rear volume */
     bool pants_tint;          /* Pants-only material darkening via 0x4d36f0 (zero global wetness!) */
     bool lower_dirt_zone;     /* Experimental: native PERSCHAR lowerzone dirt (OFF by default) */
+    bool diaper_mode;         /* Padded Diaper Shell / custom diaper.obj shrinkwrap even while clean */
     unsigned hud_pos;         /* 0 = below Health/Stamina, 1 = right of Health/Stamina, 2 = above radar */
     bool screen_splat;        /* Bar overfill + falling globs + screen splat debuff */
     bool accident_debuff;     /* Gentle reversible movement/stamina debuff while desperate, wet, or messy */
