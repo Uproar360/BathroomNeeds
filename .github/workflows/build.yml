@@ -3,12 +3,15 @@ name: Test & Build Bathroom Needs (Windows x64)
 on:
   push:
     branches: ["**"]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
 jobs:
   test-and-build:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -37,3 +40,17 @@ jobs:
           name: BathroomNeeds-LARP-0.7.0
           path: dist/BathroomNeeds-LARP-0.7.0.zip
           retention-days: 30
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/BathroomNeeds-LARP-0.7.0.zip --clobber
+          else
+            gh release create "$TAG" dist/BathroomNeeds-LARP-0.7.0.zip \
+              --title "Bathroom Needs ${TAG#v} — Stock Kerosene Edition" \
+              --generate-notes
+          fi
