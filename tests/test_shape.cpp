@@ -61,13 +61,26 @@ static void test_classify_garments() {
       assert(bngarment::classify_garment_box(lo, hi) == 3); }
     { const float lo[3] = {-0.22f, -0.13f, -0.36f}, hi[3] = {0.22f, 0.15f, 0.06f};
       assert(bngarment::classify_garment_box(lo, hi) == 3); }
+    // Short cycle/swim shorts (White Diaper Base) & high-waisted pants
+    { const float lo[3] = {-0.21f, -0.13f, -0.18f}, hi[3] = {0.21f, 0.14f, 0.06f};
+      assert(bngarment::classify_garment_box(lo, hi) == 3); }
+    { const float lo[3] = {-0.23f, -0.14f, -0.86f}, hi[3] = {0.23f, 0.16f, 0.28f};
+      assert(bngarment::classify_garment_box(lo, hi) == 3); }
     { const float lo[3] = {-0.48f, -0.18f, -0.90f}, hi[3] = {0.48f, 0.20f, 0.62f};
       assert(bngarment::classify_garment_box(lo, hi) == 4); }
     { const float lo[3] = {-0.45f, -0.16f, -0.05f}, hi[3] = {0.45f, 0.18f, 0.56f};
       assert(bngarment::classify_garment_box(lo, hi) == 0); }
     { const float lo[3] = {-0.18f, -0.12f, -0.95f}, hi[3] = {0.18f, 0.20f, -0.78f};
       assert(bngarment::classify_garment_box(lo, hi) == 0); }
-    puts("PASS  garment AABB classification accepts pants/shorts/jumpsuits and rejects tops/shoes");
+    // MetaPed place category filter: hard-excludes skin meshes, ranks outer bottoms > dress > undies
+    assert(bngarment::classify_metaped_place(0x4E347DC1u) == -1); // basebottoms
+    assert(bngarment::classify_metaped_place(0x44925BFDu) == -1); // bodylowers
+    assert(bngarment::classify_metaped_place(0x1D4C528Au) == 4);  // pants
+    assert(bngarment::classify_metaped_place(0x917311A8u) == 4);  // shorts
+    assert(bngarment::classify_metaped_place(0xE067789Fu) == 3);  // dress
+    assert(bngarment::classify_metaped_place(0x768BC00Au) == 2);  // undies
+    assert(bngarment::classify_metaped_place(0x12345678u) == 0);  // unknown -> box fallback
+    puts("PASS  garment AABB & MetaPed place classification accepts pants/shorts/dresses and excludes skin/tops/shoes");
 }
 
 static void test_prominent_mess_and_wet_types() {

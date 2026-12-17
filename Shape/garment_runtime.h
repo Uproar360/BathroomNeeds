@@ -920,8 +920,10 @@ struct BnMeshLod {
 
 struct BnMeshPiece {
     uint32_t el = 0;
+    uint32_t place = 0;
     uint64_t id = 0;
     int kind = 0;
+    int place_rank = 0;
     float lo[3] = {}, hi[3] = {};
     std::vector<BnMeshLod> lods;
     int applied_step = -1;
@@ -1138,18 +1140,23 @@ static void bnMeshRestoreAll(const char* why) {
     g_bnTel.mesh_piece_id = 0;
 }
 
-struct BnMeshCand { uint32_t el, slot; uintptr_t at; };
+struct BnMeshCand { uint32_t el, slot; uintptr_t at; uint32_t place; };
 
 static bool bnWalkGarmentBlocks(uintptr_t ped, std::vector<BnMeshCand>& out) {
     out.clear();
     auto plain = [](uint64_t v) { return v >= 0x10000 && v < 0x00007FFFFFFFFFFFull && !(v & 7); };
-    uint64_t handler = 0, app = 0, arr = 0;
-    uint32_t cnt = 0;
+    uint64_t handler = 0, app = 0, arr = 0, list = 0;
+    uint32_t cnt = 0, lcnt = 0;
     if (!ped || !bnCopyMem(&handler, ped + 0x28, 8) || !plain(handler) ||
         !bnCopyMem(&app, handler + 0x150, 8) || !plain(app) ||
         !bnCopyMem(&cnt, app + 0x28, 4) || !bnCopyMem(&arr, app + 0x30, 8) ||
         cnt == 0 || cnt > 64 || !plain(arr))
         return false;
+    if (!bnCopyMem(&lcnt, app + 0x1C, 4) || lcnt > 64 ||
+        !bnCopyMem(&list, app + 0x20, 8) || !plain(list)) {
+        lcnt = 0;
+        list = 0;
+    }
 
     std::vector<uint64_t> el(size_t(cnt) * 10);
     if (!bnCopyMem(el.data(), arr, el.size() * 8)) return false;
@@ -1164,6 +1171,8 @@ static bool bnWalkGarmentBlocks(uintptr_t ped, std::vector<BnMeshCand>& out) {
     uint8_t hdr[0x80];
     bngarment::QuantBlock qb{};
     for (uint32_t e = 0; e < cnt; ++e) {
+        uint32_t place = 0;
+        if (list && e < lcnt) bnCopyMem(&place, uintptr_t(list) + size_t(e) * 0x110 + 0x1C, 4);
         for (uint32_t l = 0; l < 3; ++l) {
             const uint64_t model = el[size_t(e) * 10 + size_t(l) * 3];
             if (!plain(model)) continue;
@@ -1186,10 +1195,31 @@ static bool bnWalkGarmentBlocks(uintptr_t ped, std::vector<BnMeshCand>& out) {
                 const size_t nb = read_node(uintptr_t(a[i]), b);
                 for (size_t k = 0; k < nb; ++k) try_block(b[k]);
             }
-            for (uintptr_t g : got) out.push_back({e, l, g});
+            for (uintptr_t g : got) out.push_back({e, l, g, place});
         }
     }
     return true;
+}
+
+static BnMeshPiece* bnPickTargetPiece(std::vector<BnMeshPiece>& pieces) {
+    BnMeshPiece* best = nullptr;
+    for (BnMeshPiece& p : pieces) {
+        if (!best) { best = &p; continue; }
+        if (p.place_rank != best->place_rank) {
+            if (p.place_rank > best->place_rank) best = &p;
+            continue;
+        }
+        const int pk = (p.kind == 3) ? 1 : 0;
+        const int bk = (best->kind == 3) ? 1 : 0;
+        if (pk != bk) {
+            if (pk > bk) best = &p;
+            continue;
+        }
+        const float pa = (p.hi[0] - p.lo[0]) * (p.hi[1] - p.lo[1]);
+        const float ba = (best->hi[0] - best->lo[0]) * (best->hi[1] - best->lo[1]);
+        if (pa > ba) best = &p;
+    }
+    return best;
 }
 
 static void bnBuildGarmentPieces(const std::vector<BnMeshCand>& cands, std::vector<BnMeshPiece>& out, bool diag_dump) {
@@ -1204,6 +1234,7 @@ static void bnBuildGarmentPieces(const std::vector<BnMeshCand>& cands, std::vect
         for (const auto& x : list) by_slot[x.slot].push_back(x.at);
         BnMeshPiece P;
         P.el = e;
+        P.place = list.empty() ? 0u : list[0].place;
         bool ok = true;
         for (auto& [sl, ats] : by_slot) {
             if (ats.size() != 1 || owners[ats[0]].size() != 1) { ok = false; break; }
@@ -1263,7 +1294,19 @@ static void bnBuildGarmentPieces(const std::vector<BnMeshCand>& cands, std::vect
         if (!ok) continue;
 
         for (int k = 0; k < 3; ++k) { P.lo[k] = boxes[0][k]; P.hi[k] = boxes[0][3 + k]; }
-        P.kind = bngarment::classify_garment_box(P.lo, P.hi);
+        const int pr = bngarment::classify_metaped_place(P.place);
+        if (pr < 0) {
+            if (diag_dump)
+                util::log("bn6 mesh piece %u: skipped body/skin place=%08X", P.el, P.place);
+            continue;
+        }
+        if (pr >= 2) {
+            P.kind = (pr == 3) ? 4 : 3;
+            P.place_rank = pr;
+        } else {
+            P.kind = bngarment::classify_garment_box(P.lo, P.hi);
+            P.place_rank = (P.kind == 3 || P.kind == 4) ? 1 : 0;
+        }
         const BnMeshLod& L0 = P.lods[0];
         uint64_t id = 0xCBF29CE484222325ull;
         id = bngarment::fnv1a(id, &L0.n, 4);
@@ -1284,8 +1327,8 @@ static void bnBuildGarmentPieces(const std::vector<BnMeshCand>& cands, std::vect
                     box_hi[a] = double(base[l]) + double(step[l]) * bngarment::kLaneMax[l];
                 }
             }
-            util::log("bn6 mesh piece %u: kind=%d id=%016llX lods=%zu v0=%u axis=%u X[%.3f..%.3f] Y[%.3f..%.3f] Z[%.3f..%.3f] room(+Y %.1fmm, -Z %.1fmm)",
-                      P.el, P.kind, static_cast<unsigned long long>(P.id), P.lods.size(), L0.n, axis,
+            util::log("bn6 mesh piece %u: place=%08X rank=%d kind=%d id=%016llX lods=%zu v0=%u axis=%u X[%.3f..%.3f] Y[%.3f..%.3f] Z[%.3f..%.3f] room(+Y %.1fmm, -Z %.1fmm)",
+                      P.el, P.place, P.place_rank, P.kind, static_cast<unsigned long long>(P.id), P.lods.size(), L0.n, axis,
                       P.lo[0], P.hi[0], P.lo[1], P.hi[1], P.lo[2], P.hi[2],
                       std::max(0.0, box_hi[1] - double(P.hi[1])) * 1000.0,
                       std::max(0.0, double(P.lo[2]) - box_lo[2]) * 1000.0);
@@ -1481,11 +1524,7 @@ static void bnMeshTick(uintptr_t ped, int who, double now, float amount, float i
         }
     }
 
-    BnMeshPiece* target = nullptr;
-    for (BnMeshPiece& p : g_bnPieces) if (p.kind == 3) { target = &p; break; }
-    if (!target) {
-        for (BnMeshPiece& p : g_bnPieces) if (p.kind == 4) { target = &p; break; }
-    }
+    BnMeshPiece* target = bnPickTargetPiece(g_bnPieces);
 
     if (want_export) {
         g_bnPendingExport = false;

@@ -171,6 +171,36 @@ inline uint64_t fnv1a(uint64_t h, const void* data, size_t len) {
     return h;
 }
 
+// Exact MetaPed place category classifier (verified 1.0.2.1 hashes from Kerosene metaped.cpp):
+//   -1 = body/skin mesh (basebottoms/bodylowers/basetops/fullbody) — NEVER deform!
+//    4 = outer lower garment (pants, shorts, skirts, cycling, swimsuit)
+//    3 = full-body dress / jumpsuit
+//    2 = underwear fallback (undies)
+//    0 = other / unknown (caller falls back to classify_garment_box)
+inline int classify_metaped_place(uint32_t place) {
+    switch (place) {
+    case 0x34596CE1u: case 0xB094E700u: case 0x05DCC7A8u: // basetops / alt / proxy
+    case 0x4E347DC1u: case 0x6EDE472Eu: case 0x121D2B2Bu: // basebottoms / alt / proxy
+    case 0x3817131Du: case 0xCFDFF07Du: case 0x71D870ADu: // bodyuppers / alt / proxy
+    case 0x44925BFDu: case 0x4B894C48u: case 0xA684DF51u: // bodylowers / alt / proxy
+    case 0xAC82AD6Bu: case 0x20AAFA4Du: case 0x5E03C64Bu: // fullbody / alt / proxy
+    case 0x378AD10Cu: case 0xC43CD230u: case 0x61326BC9u: // heads / alt / proxy
+        return -1;
+    case 0x1D4C528Au: case 0xC9A23663u: case 0xAED56539u: // pants / alt / proxy
+    case 0x917311A8u: case 0x49C12CE0u: case 0xF5D208E9u: // shorts / alt / proxy
+    case 0xA0E3AB7Fu: case 0xDAB87ACEu: case 0xFC364CF7u: // skirts / alt / proxy
+    case 0xF6D4976Du:                                     // cycling
+    case 0x1FA32872u: case 0x12E116B2u: case 0xDBF778A1u: // swimsuit / alt / proxy
+        return 4;
+    case 0xE067789Fu: case 0xF6DA9DB6u: case 0x98647411u: // dress / alt / proxy
+        return 3;
+    case 0x768BC00Au: case 0x3E3E663Eu: case 0xC78A7E1Bu: // undies / alt / proxy
+        return 2;
+    default:
+        return 0;
+    }
+}
+
 inline int classify_garment_box(const float lo[3], const float hi[3]) {
     if (lo[2] < -1.25f || hi[2] > 1.05f || std::fabs(lo[0]) > 1.0f || std::fabs(hi[0]) > 1.0f ||
         std::fabs(lo[1]) > 0.65f || std::fabs(hi[1]) > 0.65f)
@@ -178,10 +208,10 @@ inline int classify_garment_box(const float lo[3], const float hi[3]) {
     const float wx = hi[0] - lo[0];
     if (wx > 0.05f && std::fabs(lo[0] + hi[0]) / wx > 0.35f) return 0;
     const float top = hi[2], bot = lo[2];
-    if (top - bot < 0.20f || bot > 0.45f || top < -0.55f) return 0;
-    const bool upper = top > 0.25f;
-    const bool lower = bot < -0.22f && top > -0.15f;
-    if (upper && bot < -0.45f) return 4;
+    if (top - bot < 0.14f || bot > 0.45f || top < -0.55f) return 0;
+    const bool upper = top > 0.34f;
+    const bool lower = bot < -0.10f && top > -0.18f;
+    if (upper && bot < -0.20f) return 4;
     if (!upper && lower) return 3;
     return 0;
 }

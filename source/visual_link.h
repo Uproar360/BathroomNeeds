@@ -123,9 +123,9 @@ static inline void bn_close(void) {
 static inline BNChannel *bn_lock(void) {
     if (!bn_channel) {
         wchar_t name[84];
-        swprintf(name, 84, L"Local\\BathroomVisual06_%lu_gate", (unsigned long)GetCurrentProcessId());
+        swprintf(name, 84, L"Local\\BathroomVisual08_%lu_gate", (unsigned long)GetCurrentProcessId());
         bn_mutex = CreateMutexW(NULL, FALSE, name);
-        swprintf(name, 84, L"Local\\BathroomVisual06_%lu", (unsigned long)GetCurrentProcessId());
+        swprintf(name, 84, L"Local\\BathroomVisual08_%lu", (unsigned long)GetCurrentProcessId());
         bn_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(BNChannel), name);
         if (bn_mapping) bn_channel = (BNChannel *)MapViewOfFile(bn_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(BNChannel));
         if (!bn_channel || !bn_mutex) { bn_close(); return NULL; }

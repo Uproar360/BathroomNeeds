@@ -273,7 +273,6 @@ static bool bnGetModDataDir(wchar_t out[1024]) {
 
 static bool bnEnsureInit() {
     if (g_initState != 0) return g_initState > 0;
-    g_initState = -1;
 
     using BaseFn = void *(*)();
     HMODULE vh = GetModuleHandleW(L"ViceHook.dll");
@@ -282,14 +281,29 @@ static bool bnEnsureInit() {
         if (fn) g_base = reinterpret_cast<uintptr_t>(fn());
     }
     if (!g_base) g_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    if (!g_base || !bnReadable(g_base, 0x400)) return false;
+    if (!g_base || !bnReadable(g_base, 0x400)) {
+        /* Do not latch -1 yet if called before game image/ViceHook finished initializing */
+        return false;
+    }
 
     uint32_t pe = 0, stamp = 0, size = 0;
     if (!bnRd(g_base + 0x3C, pe) || pe < 0x40 || pe > 0x1000 ||
-        !bnRd(g_base + pe + 8, stamp) || !bnRd(g_base + pe + 0x18 + 0x38, size))
+        !bnRd(g_base + pe + 8, stamp) || !bnRd(g_base + pe + 0x18 + 0x38, size)) {
+        g_initState = -1;
+        bnLog("Bathroom Needs | Standalone init failed: PE header unreadable at base %p.", reinterpret_cast<void *>(g_base));
         return false;
-    if (stamp != kGameBuild || size != kGameImageSize) return false;
-    if (!bnSigOk(kResolvePedRva, kResolveSig, sizeof kResolveSig)) return false;
+    }
+    if (stamp != kGameBuild || size != kGameImageSize) {
+        g_initState = -1;
+        bnLog("Bathroom Needs | Standalone init failed: build stamp=%u size=0x%08X (need 1.0.2.1).", stamp, size);
+        return false;
+    }
+    if (!bnSigOrDetoured(kResolvePedRva, kResolveSig, sizeof kResolveSig, 6)) {
+        g_initState = -1;
+        bnLog("Bathroom Needs | Standalone init failed: resolve ped signature mismatch at +0x%llX.",
+              static_cast<unsigned long long>(kResolvePedRva));
+        return false;
+    }
 
     g_initState = 1;
     bnLog("Bathroom Needs | Standalone 1.0.2.1 garment runtime ready (compatible with stock Kerosene).");
@@ -1616,8 +1630,10 @@ struct BnMeshLod {
 };
 struct BnMeshPiece {
     uint32_t el = 0;
+    uint32_t place = 0;
     uint64_t id = 0;
     int kind = 0;
+    int place_rank = 0;
     float lo[3] = {}, hi[3] = {};
     std::vector<BnMeshLod> lods;
     int applied_step = -1;
@@ -1627,7 +1643,7 @@ struct BnMeshBackup {
     std::vector<uint64_t> orig, cur;
     uint8_t orig_hdr[0x80], cur_hdr[0x80];
 };
-struct BnMeshCand { uint32_t el, slot; uintptr_t at; };
+struct BnMeshCand { uint32_t el, slot; uintptr_t at; uint32_t place; };
 
 static std::vector<BnMeshPiece> g_pieces;
 static std::map<uintptr_t, BnMeshBackup> g_mine;
@@ -2038,13 +2054,18 @@ static void bnMeshRestoreAll(const char *why, bool quiet_unload = false) {
 
 static bool bnWalkGarmentBlocks(uintptr_t ped, std::vector<BnMeshCand> &out) {
     out.clear();
-    uint64_t handler = 0, app = 0, arr = 0;
-    uint32_t cnt = 0;
+    uint64_t handler = 0, app = 0, arr = 0, list = 0;
+    uint32_t cnt = 0, lcnt = 0;
     if (!ped || !bnCopyMem(&handler, ped + 0x28, 8) || !bnPlainPtr(handler) ||
         !bnCopyMem(&app, uintptr_t(handler) + 0x150, 8) || !bnPlainPtr(app) ||
         !bnCopyMem(&cnt, uintptr_t(app) + 0x28, 4) || !bnCopyMem(&arr, uintptr_t(app) + 0x30, 8) ||
         cnt == 0 || cnt > 64 || !bnPlainPtr(arr))
         return false;
+    if (!bnCopyMem(&lcnt, uintptr_t(app) + 0x1C, 4) || lcnt > 64 ||
+        !bnCopyMem(&list, uintptr_t(app) + 0x20, 8) || !bnPlainPtr(list)) {
+        lcnt = 0;
+        list = 0;
+    }
 
     std::vector<uint64_t> el(size_t(cnt) * 10);
     if (!bnCopyMem(el.data(), uintptr_t(arr), el.size() * 8)) return false;
@@ -2059,6 +2080,8 @@ static bool bnWalkGarmentBlocks(uintptr_t ped, std::vector<BnMeshCand> &out) {
     uint8_t hdr[0x80];
     bngarment::QuantBlock qb{};
     for (uint32_t e = 0; e < cnt; ++e) {
+        uint32_t place = 0;
+        if (list && e < lcnt) bnCopyMem(&place, uintptr_t(list) + size_t(e) * 0x110 + 0x1C, 4);
         for (uint32_t l = 0; l < 3; ++l) {
             const uint64_t model = el[size_t(e) * 10 + size_t(l) * 3];
             if (!bnPlainPtr(model)) continue;
@@ -2081,10 +2104,31 @@ static bool bnWalkGarmentBlocks(uintptr_t ped, std::vector<BnMeshCand> &out) {
                 const size_t nb = read_node(uintptr_t(a[i]), b);
                 for (size_t k = 0; k < nb; ++k) try_block(b[k]);
             }
-            for (uintptr_t g : got) out.push_back({e, l, g});
+            for (uintptr_t g : got) out.push_back({e, l, g, place});
         }
     }
     return true;
+}
+
+static BnMeshPiece *bnPickTargetPiece(std::vector<BnMeshPiece> &pieces) {
+    BnMeshPiece *best = nullptr;
+    for (BnMeshPiece &p : pieces) {
+        if (!best) { best = &p; continue; }
+        if (p.place_rank != best->place_rank) {
+            if (p.place_rank > best->place_rank) best = &p;
+            continue;
+        }
+        const int pk = (p.kind == 3) ? 1 : 0;
+        const int bk = (best->kind == 3) ? 1 : 0;
+        if (pk != bk) {
+            if (pk > bk) best = &p;
+            continue;
+        }
+        const float pa = (p.hi[0] - p.lo[0]) * (p.hi[1] - p.lo[1]);
+        const float ba = (best->hi[0] - best->lo[0]) * (best->hi[1] - best->lo[1]);
+        if (pa > ba) best = &p;
+    }
+    return best;
 }
 
 static void bnBuildGarmentPieces(const std::vector<BnMeshCand> &cands,
@@ -2100,6 +2144,7 @@ static void bnBuildGarmentPieces(const std::vector<BnMeshCand> &cands,
         for (const auto &x : list) by_slot[x.slot].push_back(x.at);
         BnMeshPiece P;
         P.el = e;
+        P.place = list.empty() ? 0u : list[0].place;
         bool ok = true;
         for (auto &[sl, ats] : by_slot) {
             if (ats.size() != 1 || owners[ats[0]].size() != 1) { ok = false; break; }
@@ -2159,7 +2204,19 @@ static void bnBuildGarmentPieces(const std::vector<BnMeshCand> &cands,
         if (!ok) continue;
 
         for (int k = 0; k < 3; ++k) { P.lo[k] = boxes[0][k]; P.hi[k] = boxes[0][3 + k]; }
-        P.kind = bngarment::classify_garment_box(P.lo, P.hi);
+        const int pr = bngarment::classify_metaped_place(P.place);
+        if (pr < 0) {
+            if (diag_dump)
+                bnLog("bn standalone piece %u: skipped body/skin place=%08X", P.el, P.place);
+            continue;
+        }
+        if (pr >= 2) {
+            P.kind = (pr == 3) ? 4 : 3;
+            P.place_rank = pr;
+        } else {
+            P.kind = bngarment::classify_garment_box(P.lo, P.hi);
+            P.place_rank = (P.kind == 3 || P.kind == 4) ? 1 : 0;
+        }
         const BnMeshLod &L0 = P.lods[0];
         uint64_t id = 0xCBF29CE484222325ull;
         id = bngarment::fnv1a(id, &L0.n, 4);
@@ -2167,8 +2224,8 @@ static void bnBuildGarmentPieces(const std::vector<BnMeshCand> &cands,
         P.id = bngarment::fnv1a(id, L0.orig.data(), L0.orig.size() * 8);
 
         if (diag_dump) {
-            bnLog("bn standalone piece %u: kind=%d id=%016llX lods=%zu v0=%u Z[%.3f..%.3f]",
-                  P.el, P.kind, static_cast<unsigned long long>(P.id), P.lods.size(), L0.n, P.lo[2], P.hi[2]);
+            bnLog("bn standalone piece %u: place=%08X rank=%d kind=%d id=%016llX lods=%zu v0=%u Z[%.3f..%.3f]",
+                  P.el, P.place, P.place_rank, P.kind, static_cast<unsigned long long>(P.id), P.lods.size(), L0.n, P.lo[2], P.hi[2]);
         }
         if (P.kind == 3 || P.kind == 4) out.push_back(std::move(P));
     }
@@ -2338,11 +2395,7 @@ static void bnStandaloneStepInner(uint64_t ped_a, uint64_t ped_b, const BNFrame 
         }
     }
 
-    BnMeshPiece *target = nullptr;
-    for (BnMeshPiece &p : g_pieces) if (p.kind == 3) { target = &p; break; }
-    if (!target) {
-        for (BnMeshPiece &p : g_pieces) if (p.kind == 4) { target = &p; break; }
-    }
+    BnMeshPiece *target = bnPickTargetPiece(g_pieces);
 
     if (want_export) {
         g_pendingExport = false;

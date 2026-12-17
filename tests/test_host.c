@@ -273,7 +273,7 @@ int main(int argc,char **argv) {
 
     /* Stock Kerosene 36-row menu (ABI v1) */
     KeroseneAddonInfoV1 about={0};
-    assert(!kerosene_addon_info(&about) && about.abi_major==1 && !strcmp(about.version,"0.8.0"));
+    assert(!kerosene_addon_info(&about) && about.abi_major==1 && !strcmp(about.version,"0.8.1"));
     KeroseneApiV1 api={.size=sizeof api,.abi_major=1,.register_tick=bind_tick,.menu_create=menu,
                         .add_action=add,.add_info=info,.get_state=current_state};
     assert(!kerosene_addon_init(&api) && rows==36 && status && menu_tick);

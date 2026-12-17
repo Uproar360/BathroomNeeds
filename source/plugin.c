@@ -124,7 +124,7 @@ bool plugin_start(void) {
     clothes_init(&sim.cfg);
     react_init();
     atomic_store_explicit(&ready, true, memory_order_release);
-    logLine("Bathroom Needs 0.7.0 | Waiting for story mode (works with stock Kerosene).");
+    logLine("Bathroom Needs 0.8.1 | Waiting for story mode (works with stock Kerosene).");
     return true;
 }
 
@@ -175,16 +175,17 @@ void plugin_update(uint64_t wall_ms) {
             welcomed=true;
             if (sim.cfg.hide_meters || scene_hidden()) logLine("Bathroom Needs | Ready in free roam.");
             else if (sim.cfg.preview_key==54 && sim.cfg.use_key==34)
-                report("Bathroom Needs 0.7.0 ready! Alt+7 previews, Alt+Del wets, Alt+Bksp cleans.");
-            else report("Bathroom Needs 0.7.0 ready with your custom keys!");
+                report("Bathroom Needs 0.8.1 ready! Alt+7 previews, Alt+Del wets, Alt+Bksp cleans.");
+            else report("Bathroom Needs 0.8.1 ready with your custom keys!");
         }
         bool tuning=button==VISUAL_STATUS || button==SHAPE_UP || button==SHAPE_DOWN ||
                     button==HIDE_METERS || button==TOGGLE_HUD || button==TOGGLE_PREVIEW ||
                     button==CLEAR_PREVIEW || button==INSTANT_CLEAN ||
                     button==CYCLE_MESS_TYPE || button==CYCLE_WET_TYPE ||
-                    button==EQUIP_HERO_PANTS || button==EXPORT_PANTS_OBJ || button==RELOAD_MORPH ||
+                    button==EQUIP_HERO_PANTS || button==EQUIP_DIAPER_BASE ||
+                    button==EXPORT_PANTS_OBJ || button==RELOAD_MORPH ||
                     button==CYCLE_HUD_POS || button==TOGGLE_SCREEN_SPLAT || button==TOGGLE_DEBUFF ||
-                    button==TOGGLE_MINIGAME ||
+                    button==TOGGLE_MINIGAME || button==TOGGLE_DIAPER_MODE ||
                     button==TOGGLE_MESH || button==TOGGLE_BONES || button==TOGGLE_SPRING ||
                     button==TOGGLE_WIDEN_BOX || button==TOGGLE_PANTS_TINT ||
                     button==TOGGLE_LOWER_DIRT || button==DIAG_DUMP;
@@ -249,7 +250,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1 *o
     out->flags=0;
     snprintf(out->id,sizeof out->id,"local.bathroomneeds");
     snprintf(out->name,sizeof out->name,"Bathroom Needs");
-    snprintf(out->version,sizeof out->version,"0.8.0");
+    snprintf(out->version,sizeof out->version,"0.8.1");
     return KEROSENE_OK;
 }
 KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1 *api) {

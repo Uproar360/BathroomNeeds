@@ -263,7 +263,7 @@ void clothes_init(const Config *cfg) {
     fx.can_stamina_dep = nativeExists(STAMINA_DEP_SET);
     fx.can_cam_shake = nativeExists(CAM_SHAKE);
     clothes_clear(0);
-    logLine("Bathroom Needs 0.8.0 | Standalone garment engine + Diaper Shell/OBJ + strain pose active.");
+    logLine("Bathroom Needs 0.8.1 | Standalone garment engine + Diaper Shell/OBJ + strain pose active.");
 }
 
 static bool same_actor(const Sample *p, Ref ped) {
@@ -293,7 +293,7 @@ void clothes_sample(Needs *s, Ref ped, bool menu, Action button) {
         logLine(s->notice);
         char detail[240];
         snprintf(detail, sizeof detail,
-                 "Bathroom Needs 0.8.0 diag | mesh=%d bones=%d spring=%d widen=%d tint=%d diaper=%d splat=%d debuff=%d piece=%016llX clamped=%u",
+                 "Bathroom Needs 0.8.1 diag | mesh=%d bones=%d spring=%d widen=%d tint=%d diaper=%d splat=%d debuff=%d piece=%016llX clamped=%u",
                  s->cfg.garment_mesh, s->cfg.garment_bones, s->cfg.garment_spring,
                  s->cfg.mesh_widen_box, s->cfg.pants_tint, s->cfg.diaper_mode, s->cfg.screen_splat, s->cfg.accident_debuff,
                  (unsigned long long)fx.tel.mesh_piece_id, fx.tel.mesh_verts_clamped);

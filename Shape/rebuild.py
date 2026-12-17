@@ -52,7 +52,7 @@ with ThreadPoolExecutor(max_workers=4) as pool:
 run(zig,'c++','-target','x86_64-windows-gnu','-shared','-O2','-s','-o','Kerosene.dll',
     *objects,'src/Kerosene.rc','obj/ViceHook.lib','-luser32','-lgdi32','-lhid','-lsetupapi','-lwinhttp','-ladvapi32')
 binary=(dest/'Kerosene.dll').read_bytes()
-if b'KEROSENE-VERSION:0.12.1-alpha+bn6:' not in binary or 'BathroomVisual06'.encode('utf-16-le') not in binary:
+if b'KEROSENE-VERSION:0.12.1-alpha+bn6:' not in binary or 'BathroomVisual08'.encode('utf-16-le') not in binary:
     raise SystemExit('Companion version or add-on missing.')
 if any(tag in binary for tag in (b'SendInput',b'PrintWindow',b'StretchBlt')):
     raise SystemExit('Expected standard release configuration.')

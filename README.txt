@@ -1,11 +1,15 @@
 ========================================================================
-  BATHROOM NEEDS 0.8.0  —  Diaper .OBJ, Physical Foley & Going Animations
+  BATHROOM NEEDS 0.8.1  —  Diaper .OBJ, Physical Foley & Going Animations
   For GTA VI (Xbox Series build 1.0.2.1) on LARP 1.3.0 / ViceHook / Kerosene
 ========================================================================
 
-Welcome to Bathroom Needs 0.8.0!
+Welcome to Bathroom Needs 0.8.1!
+(Hotfix over 0.8.0: eliminates IPC collision with older Kerosene builds via
+Local\BathroomVisual08, uses exact MetaPed place category targeting so outer
+pants/shorts always bulge and basebottoms skin is excluded, and fixes early
+standalone init + short-shorts/high-waisted AABB classification.)
 
-What's New in 0.8.0
+What's New in 0.8.x
 -------------------
 
 1. Fixed Showcase Sweatpants + New 1-Click "White Diaper Base" Outfit
